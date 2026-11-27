@@ -51,5 +51,5 @@ Each leased GPU has a `gpu-lease __hold` process that keeps its lock. `release` 
 
 ## Settings for One Caller
 
-- `GPU_LEASE_RESERVED=0,1` replaces the reservations for that caller.
+- `GPU_LEASE_RESERVED=0,1` replaces the reservations for that caller. A lease that takes a GPU the shared policy reserves still goes to the audit log.
 - `NO_COLOR=1` turns off color in the status table.

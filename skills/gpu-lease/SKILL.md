@@ -13,7 +13,7 @@ Every user on a machine shares one lease directory, so all users' leases see eac
 
 - GPU work on these hosts MUST go through `gpu-lease run` or `gpu-lease acquire`. You MUST NOT pick GPUs from `nvidia-smi` or set `CUDA_VISIBLE_DEVICES` by hand, because another job can take the same GPU in between.
 - If nothing is free, you MUST NOT launch anyway. Wait with `--wait` or ask for fewer GPUs. If neither works, ask the user.
-- You MUST NOT pass `--allow-reserved` or `--ignore-claims` unless the user explicitly asks for it. Both take GPUs that someone set aside, and every override goes to a lab-wide audit log.
+- You MUST NOT pass `--allow-reserved` or `--ignore-claims` unless the user explicitly asks for it. Both take GPUs that someone set aside, and every override goes to a lab-wide audit log. When the user does ask, pass their reason as `--reason TEXT`, so that the log says why. `--ignore-claims` requires it.
 - Scripts MUST read `gpu-lease status --json`. The table is for people, and its layout can change.
 
 ## Run a Job
@@ -37,6 +37,16 @@ Other flags of `run` and `acquire`:
 - `--prefer 6,7` tries those GPUs first, then any other free GPU.
 - `--all` takes every free GPU.
 - `--note TEXT` labels the lease in `status`.
+
+### Snakemake
+
+With the `local-gpu` executor, wrap the whole run:
+
+```sh
+gpu-lease run -n 4 --wait inf -- snakemake --executor local-gpu --jobs 4 ...
+```
+
+The executor takes its GPUs from the `CUDA_VISIBLE_DEVICES` that `run` sets, and gives each job its own. The lease ends with Snakemake, so it never needs a release and cannot expire mid-run. The executor's own locks live in `/tmp/snakemake-local-gpu-$USER`, so it MUST NOT run without a lease: it would see other users' leased GPUs as free. Its `--local-gpu-lock-dir` MUST NOT point at the lease directory, or it waits forever on your own lease.
 
 ## Hold GPUs Without a Job
 
@@ -80,6 +90,7 @@ Every policy change goes to `audit.log` in the lease directory. So does every le
 | --- | --- |
 | `wanted 2 GPU(s), 1 free. Nothing claimed` | Too few GPUs are free. Retry with `--wait` or ask for fewer GPUs. |
 | `GPU 0 is reserved (...)` or `GPU 4 is claimed by alice` | `--gpu` named a GPU set aside for others. Pick another, or ask the user. |
+| `--reason explains --ignore-claims or --allow-reserved` | `--reason` came without a flag that overrides the policy. Drop it. |
 | `MIG is enabled on GPU N` | `gpu-lease` leases whole GPUs only. |
 | `cannot load NVML` | This host has no NVIDIA driver. |
 | `an admin can create the lease directory` | The lease directory is missing and cannot be created. Read `references/admin.md`. |
