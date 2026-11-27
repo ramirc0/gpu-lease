@@ -332,6 +332,33 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #[test]
+        fn any_lease_and_gpu_numbers_render(
+            note in "\\PC{0,200}",
+            acquired_at in proptest::num::f64::ANY,
+            expires_at in proptest::option::of(proptest::num::f64::ANY),
+            used in proptest::num::u64::ANY,
+            total in proptest::num::u64::ANY,
+            utilization in proptest::option::of(proptest::num::u32::ANY),
+            color in proptest::bool::ANY,
+        ) {
+            let mut list = gpus(2);
+            list[0].memory = Some(Memory { used, total });
+            list[0].utilization = utilization;
+            let mut taken = lease(&note);
+            taken.acquired_at = acquired_at;
+            taken.expires_at = expires_at;
+            let state = State::from([(0, GpuState::Leased(Some(taken))), (1, GpuState::Free)]);
+            let policy = Policy::default();
+
+            let text = table(&caller(), Path::new("/l"), &list, &policy, &state, color);
+            let _ = json(&caller(), Path::new("/l"), &list, &policy, &state);
+
+            proptest::prop_assert!(text.ends_with("1 free: 1\n"), "{}", text);
+        }
+    }
+
     fn render(state: State, color: bool) -> String {
         let policy = Policy::default();
         table(

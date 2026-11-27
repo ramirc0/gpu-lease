@@ -139,6 +139,13 @@ mod tests {
 
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn any_text_parses_as_a_process_or_fails_cleanly(text in "\\PC{0,30}") {
+            let _ = text.parse::<Process>();
+        }
+    }
+
     #[test]
     fn this_process_is_alive() {
         assert!(Process::current().is_alive());

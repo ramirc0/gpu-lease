@@ -155,6 +155,26 @@ impl FromStr for GpuList {
 mod tests {
     use super::*;
 
+    proptest::proptest! {
+        #[test]
+        fn any_text_parses_as_a_gpu_list_or_fails_cleanly(spec in "\\PC{0,40}") {
+            let _ = spec.parse::<GpuList>();
+        }
+
+        #[test]
+        fn a_parsed_gpu_list_has_no_repeats_and_stays_small(
+            spec in "([0-9]{1,10}(-[0-9]{1,10})?,){1,6}"
+        ) {
+            if let Ok(GpuList(gpus)) = spec.parse::<GpuList>() {
+                let mut unique = gpus.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                proptest::prop_assert_eq!(unique.len(), gpus.len());
+                proptest::prop_assert!(gpus.len() <= MOST_GPUS);
+            }
+        }
+    }
+
     fn policy() -> Policy {
         Policy {
             reserved: BTreeMap::from([("GPU-0".into(), "maintenance".into())]),

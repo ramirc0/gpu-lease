@@ -877,6 +877,76 @@ fn main() {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    /// Words that the command line takes, so random lists of them reach deep
+    /// into parsing.
+    const WORDS: &[&str] = &[
+        "status",
+        "acquire",
+        "release",
+        "renew",
+        "run",
+        "claim",
+        "unclaim",
+        "reserve",
+        "unreserve",
+        "__hold",
+        "--",
+        "-n",
+        "--up-to",
+        "--all",
+        "--gpu",
+        "--prefer",
+        "--wait",
+        "--note",
+        "--allow-reserved",
+        "--ignore-claims",
+        "--reason",
+        "--hours",
+        "--pid",
+        "--for",
+        "--json",
+        "--lease",
+        "--job",
+        "--expires-at",
+        "--detached",
+        "0",
+        "1",
+        "-1",
+        "3,1",
+        "0-7",
+        "7-0",
+        "inf",
+        "nan",
+        "1e308",
+        "12:34",
+        "x",
+        "",
+        "{gpus}",
+        "\u{0}",
+        "é",
+    ];
+
+    proptest! {
+        #[test]
+        fn time_flags_take_only_sensible_numbers(text in "\\PC{0,12}") {
+            if let Ok(hours) = hours(&text) {
+                prop_assert!(hours > 0.0 && (hours * 3600.0).is_finite());
+            }
+            if let Ok(seconds) = seconds(&text) {
+                prop_assert!(seconds >= 0.0);
+            }
+        }
+
+        #[test]
+        fn any_command_line_parses_or_fails_cleanly(
+            words in proptest::collection::vec(proptest::sample::select(WORDS), 0..10)
+        ) {
+            let _ = parse(&words);
+        }
+    }
+
     fn parse(args: &[&str]) -> Result<Action, clap::Error> {
         Cli::try_parse_from(["gpu-lease"].iter().chain(args)).map(|cli| cli.action)
     }
