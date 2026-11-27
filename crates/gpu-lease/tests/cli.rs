@@ -20,7 +20,17 @@ struct Machine {
 }
 
 impl Machine {
+    /// A machine whose policy reserves GPU 0, so that the first free GPU is 1.
     fn new(gpus: u32) -> Machine {
+        let machine = Machine::bare(gpus);
+        fs::create_dir_all(machine.leases()).unwrap();
+        let policy = r#"{"reserved": {"0": "kept free"}}"#;
+        fs::write(machine.leases().join("policy.json"), policy).unwrap();
+        machine
+    }
+
+    /// A machine without a policy file.
+    fn bare(gpus: u32) -> Machine {
         let machine = Machine {
             tmp: TempDir::new().unwrap(),
         };
@@ -594,7 +604,7 @@ fn taking_a_reserved_gpu_is_logged_with_or_without_a_reason() {
     assert_eq!(stdout(&why), "0\n", "{}", stderr(&why));
     assert_eq!(
         lease["overrides"],
-        json!([{"kind": "reservation", "note": "reserved by default", "reason": "debug"}])
+        json!([{"kind": "reservation", "note": "kept free", "reason": "debug"}])
     );
     assert_eq!(
         (stdout(&bare).as_str(), stdout(&around).as_str()),
@@ -606,9 +616,9 @@ fn taking_a_reserved_gpu_is_logged_with_or_without_a_reason() {
         .filter(|line| line.contains("took GPU 0"))
         .collect();
     assert_eq!(taken.len(), 3, "{log}");
-    assert!(taken[0].ends_with("overriding the reservation \"reserved by default\": debug"));
-    assert!(taken[1].ends_with("overriding the reservation \"reserved by default\""));
-    assert!(taken[2].ends_with("overriding the reservation \"reserved by default\""));
+    assert!(taken[0].ends_with("overriding the reservation \"kept free\": debug"));
+    assert!(taken[1].ends_with("overriding the reservation \"kept free\""));
+    assert!(taken[2].ends_with("overriding the reservation \"kept free\""));
 }
 
 #[test]
@@ -620,4 +630,14 @@ fn a_reason_needs_a_flag_that_overrides_policy() {
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("--reason explains --ignore-claims or --allow-reserved"));
     assert_eq!(machine.state(1), "free");
+}
+
+#[test]
+fn a_machine_without_a_policy_reserves_nothing() {
+    let machine = Machine::bare(2);
+
+    let out = machine.run(&["acquire", "--hours", "0.01"]);
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(stdout(&out), "0\n", "{}", stderr(&out));
 }

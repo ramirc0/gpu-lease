@@ -4,7 +4,7 @@ Claim NVIDIA GPUs on a shared machine so that concurrent jobs never land on the 
 
 ## Description
 
-Checking `nvidia-smi` and then launching is a race. Two jobs that check within the same few seconds see the same free GPU and both take it. `gpu-lease` does the check and the claim inside one lock, so only one caller wins a GPU. A GPU is free when it has no lease and the NVIDIA driver reports no compute process on it. Reserved GPUs are skipped, and GPU 0 is reserved by default.
+Checking `nvidia-smi` and then launching is a race. Two jobs that check within the same few seconds see the same free GPU and both take it. `gpu-lease` does the check and the claim inside one lock, so only one caller wins a GPU. A GPU is free when it has no lease and the NVIDIA driver reports no compute process on it. GPUs that the lab reserves or claims for someone else are skipped.
 
 Every user on a machine shares one lease directory. A lease is an `flock` on the GPU's lock file there, held by a small background process. The kernel drops the lock when that process exits, so a crashed job never leaves a stale lease. Only the lease's owner, or root, can release it.
 

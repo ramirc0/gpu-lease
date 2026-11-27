@@ -73,7 +73,7 @@ States are `free`, `leased`, `busy` (a process runs without a lease), `reserved`
 
 ## Claims and Reservations
 
-The lease directory holds one policy for the whole machine. `reserve` keeps GPUs from everyone, and GPU 0 is reserved by default. `claim` keeps GPUs for one user. You SHOULD change the policy only when the user asks, because it changes what every lab member can use.
+The lease directory holds one policy for the whole machine. `reserve` keeps GPUs from everyone, and `claim` keeps GPUs for one user. A new machine reserves and claims nothing. You SHOULD change the policy only when the user asks, because it changes what every lab member can use.
 
 ```sh
 gpu-lease claim 4-7 --for alice

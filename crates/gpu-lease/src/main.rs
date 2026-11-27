@@ -38,8 +38,8 @@ use process::{Process, lineage};
 /// process test catches jobs started without this tool. Free memory is never
 /// the test.
 ///
-/// The policy reserves GPUs for everyone (GPU 0 by default) and claims GPUs
-/// for one user. `reserve` and `claim` change it, and every change goes to
+/// The policy reserves GPUs for everyone and claims GPUs for one user. A new
+/// machine reserves and claims nothing. `reserve` and `claim` change it, and every change goes to
 /// the audit log in the lease directory. So does every lease that takes a
 /// reserved or claimed GPU. GPU_LEASE_RESERVED overrides the reservations for
 /// one caller.

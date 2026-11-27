@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Removed
 
+- The default reservation of GPU 0. A machine without a `policy.json` reserves nothing, and `gpu-lease reserve 0` brings it back.
 - `GPU_LEASE_DIR` at run time, outside debug builds, and the search for `/var/lib/gpu-lease`.
 
 ## [0.1.0] - 2026-11-26

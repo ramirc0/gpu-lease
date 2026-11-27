@@ -7,8 +7,9 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 /// Which GPUs each user may lease. It lives in the lease directory as
-/// `policy.json`, so every user sees the same one.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// `policy.json`, so every user sees the same one. Without that file, nothing
+/// is reserved or claimed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Policy {
     /// GPUs kept out of every user's pool, with the reason.
     #[serde(default)]
@@ -16,16 +17,6 @@ pub struct Policy {
     /// GPUs kept for one user each, by user name.
     #[serde(default)]
     pub claims: BTreeMap<u32, String>,
-}
-
-impl Default for Policy {
-    /// GPU 0 reserved, as the Python `gpu-lease` has it, and no claims.
-    fn default() -> Policy {
-        Policy {
-            reserved: BTreeMap::from([(0, "reserved by default".into())]),
-            claims: BTreeMap::new(),
-        }
-    }
 }
 
 /// Why a user may not lease a GPU.
@@ -159,9 +150,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_reserves_gpu_0_and_claims_nothing() {
+    fn the_default_sets_nothing_aside() {
         let policy = Policy::default();
-        assert_eq!(policy.reserved.keys().collect::<Vec<_>>(), [&0]);
+        assert!(policy.reserved.is_empty());
         assert!(policy.claims.is_empty());
     }
 
