@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- `status`, `acquire`, `release` and `run`, with the commands and output of Jacob Schreiber's Python `gpu-lease`.
+- `status`, `acquire`, `release` and `run`, with the commands of Jacob Schreiber's Python `gpu-lease`. `acquire` prints the same indices, and `status` ends with the same `N free:` line.
 - One lease directory that every user on a machine shares: `GPU_LEASE_DIR` if set, else `/var/lib/gpu-lease` if it exists, else `/scratch/gpu-lease`.
 - Leases as per-GPU `flock` locks held by a background process, so a crashed job never leaves a stale lease. Each GPU of a lease can be released alone.
 - `renew` to extend a lease that `acquire` took.

@@ -81,5 +81,5 @@ See [CHANGELOG.md](CHANGELOG.md).
 
 ## Acknowledgments
 
-* Jacob Schreiber's Python `gpu-lease`, whose commands and output this tool keeps.
+* Jacob Schreiber's Python `gpu-lease`. This tool keeps its commands and the output that scripts read: the indices that `acquire` prints and the `N free:` line of `status`.
 * The lock design of `snakemake-executor-plugin-local-gpu`, and the multiuser design of [redhat-et/gpulease](https://github.com/redhat-et/gpulease).
