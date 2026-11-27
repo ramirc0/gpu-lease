@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `gpu-lease` are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-11-26
+
+### Added
+
+- `status`, `acquire`, `release` and `run`, with the commands and output of Jacob Schreiber's Python `gpu-lease`.
+- One lease directory that every user on a machine shares: `GPU_LEASE_DIR` if set, else `/var/lib/gpu-lease` if it exists, else `/scratch/gpu-lease`.
+- Leases as per-GPU `flock` locks held by a background process, so a crashed job never leaves a stale lease. Each GPU of a lease can be released alone.
+- `renew` to extend a lease that `acquire` took.
+- `status --json` for scripts, and a status table that shows the user, memory, utilization and command of each GPU.
+- `--wait` to retry until GPUs free up, and `--gpu` and `--prefer` to pick GPUs.
+- Claims and reservations shared through `policy.json`, with `claim`, `unclaim`, `reserve` and `unreserve`. `--ignore-claims --reason` takes a claimed GPU, and `audit.log` records every policy change and override.
+- `CUDA_DEVICE_ORDER=PCI_BUS_ID` in the environment of jobs that `run` starts, so CUDA numbers GPUs as `nvidia-smi` does.
+- Refusal of GPUs with MIG enabled, since leases cover whole GPUs.
+
+[Unreleased]: https://github.com/ramirc0/pgl-utils/compare/gpu-lease-v0.1.0...HEAD
+[0.1.0]: https://github.com/ramirc0/pgl-utils/releases/tag/gpu-lease-v0.1.0

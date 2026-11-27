@@ -64,6 +64,10 @@ gpu-lease run --help
 
 Christian Ramirez (christian.ramirez1@umassmed.edu)
 
+## Version History
+
+See [CHANGELOG.md](CHANGELOG.md).
+
 ## Acknowledgments
 
 * Jacob Schreiber's Python `gpu-lease`, whose commands and output this tool keeps.
