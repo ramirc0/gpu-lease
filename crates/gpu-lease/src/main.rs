@@ -39,7 +39,8 @@ use lease::{ClaimError, GpuState, Gpus, Leases, Outcome, State, Terms, Want, Whi
 /// `{gpus}` in the command, it is replaced by the physical indices and
 /// CUDA_VISIBLE_DEVICES is left alone. Without it, CUDA_VISIBLE_DEVICES is set
 /// to the leased indices, so torch sees them as cuda:0..N-1. GPU_LEASE_IDS
-/// carries the physical indices in both forms.
+/// carries the physical indices in both forms. Both set
+/// CUDA_DEVICE_ORDER=PCI_BUS_ID, so CUDA numbers GPUs as `nvidia-smi` does.
 ///
 /// This coordinates one user's jobs. It is not a scheduler. Nothing stops a
 /// job that ignores the tool, and there is no queue. A caller that finds
@@ -367,7 +368,9 @@ fn job(cmd: &[String], ids: &str) -> Command {
     let placeholder = cmd.iter().any(|part| part.contains("{gpus}"));
     let mut parts = cmd.iter().map(|part| part.replace("{gpus}", ids));
     let mut job = Command::new(parts.next().unwrap_or_default());
-    job.args(parts).env("GPU_LEASE_IDS", ids);
+    job.args(parts)
+        .env("GPU_LEASE_IDS", ids)
+        .env("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
     if !placeholder {
         job.env("CUDA_VISIBLE_DEVICES", ids);
     }
@@ -488,6 +491,10 @@ mod tests {
         assert_eq!(job.get_program(), "python3");
         assert_eq!(job.get_args().collect::<Vec<_>>(), ["train.py"]);
         assert_eq!(env_of(&job, "CUDA_VISIBLE_DEVICES").as_deref(), Some("2,3"));
+        assert_eq!(
+            env_of(&job, "CUDA_DEVICE_ORDER").as_deref(),
+            Some("PCI_BUS_ID")
+        );
         assert_eq!(env_of(&job, "GPU_LEASE_IDS").as_deref(), Some("2,3"));
     }
 
@@ -496,6 +503,10 @@ mod tests {
         let job = job(&["launch".into(), "--gpus={gpus}".into()], "2,3");
         assert_eq!(job.get_args().collect::<Vec<_>>(), ["--gpus=2,3"]);
         assert_eq!(env_of(&job, "CUDA_VISIBLE_DEVICES"), None);
+        assert_eq!(
+            env_of(&job, "CUDA_DEVICE_ORDER").as_deref(),
+            Some("PCI_BUS_ID")
+        );
         assert_eq!(env_of(&job, "GPU_LEASE_IDS").as_deref(), Some("2,3"));
     }
 
