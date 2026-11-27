@@ -259,3 +259,22 @@ fn wait_free_reports_when_a_lock_goes() {
             .unwrap()
     );
 }
+
+#[test]
+fn rewrite_replaces_the_record_of_a_held_lock() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+    let claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
+    claim[0].record(&lease("before")).unwrap();
+
+    dir.rewrite(&dir.lock().unwrap(), &gpus[0], &lease("after"))
+        .unwrap();
+
+    assert_eq!(dir.lease(&gpus[0]).unwrap().note.as_deref(), Some("after"));
+    let lock = dir.lock().unwrap();
+    assert!(
+        dir.is_leased(&lock, &gpus[0]).unwrap(),
+        "the lock stays held"
+    );
+}

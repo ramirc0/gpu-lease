@@ -337,3 +337,34 @@ fn another_users_lease_is_shown_and_not_released() {
     assert!(stderr(&release).contains("GPU 1: held by someone, not released"));
     drop(held);
 }
+
+#[test]
+fn renew_moves_the_expiry_of_an_acquired_lease() {
+    let machine = Machine::new(2);
+    machine.run(&["acquire", "--hours", "0.0003"]);
+
+    let renew = machine.run(&["renew", "1", "--hours", "0.01"]);
+    thread::sleep(Duration::from_millis(2500));
+    let status = machine.status();
+    machine.run(&["release", "--all"]);
+
+    assert!(
+        stderr(&renew).contains("GPU 1: renewed"),
+        "{}",
+        stderr(&renew)
+    );
+    assert!(status.contains("GPU 1: leased"), "{status}");
+}
+
+#[test]
+fn renew_leaves_a_lease_that_ends_with_its_process() {
+    let machine = Machine::new(2);
+
+    let out = machine.run(&["run", "--", BIN, "renew", "--all"]);
+
+    assert!(
+        stderr(&out).contains("GPU 1: ends with its process, so it has no expiry to renew"),
+        "{}",
+        stderr(&out)
+    );
+}

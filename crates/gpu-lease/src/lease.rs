@@ -261,6 +261,16 @@ impl LeaseDir {
         Ok(enough.then_some(claim))
     }
 
+    /// Replace the lease recorded for `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the lock file cannot be written.
+    pub fn rewrite(&self, _lock: &DirLock, gpu: &Gpu, lease: &Lease) -> io::Result<()> {
+        let path = self.lock_path(gpu);
+        write_lease(&open_shared(&path)?, lease).map_err(at(&path))
+    }
+
     /// Wait up to `timeout` for `gpu`'s lock to be let go. Returns whether it
     /// was.
     ///

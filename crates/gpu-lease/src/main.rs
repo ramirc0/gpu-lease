@@ -71,7 +71,7 @@ enum Action {
     ///
     /// All or nothing: with -n, either every requested GPU is claimed or none
     /// is and the exit status is 1. The lease is not tied to a process, so it
-    /// expires after --hours unless --pid ties it to one.
+    /// expires after --hours unless --pid ties it to one. `renew` extends it.
     Acquire {
         #[command(flatten)]
         count: Count,
@@ -98,6 +98,23 @@ enum Action {
         /// Release all of your leases, except those held by another running process.
         #[arg(long, conflicts_with = "gpus")]
         all: bool,
+    },
+
+    /// Extend leases you took with `acquire`.
+    ///
+    /// A lease tied to a process ends with it, so it has no expiry to extend.
+    Renew {
+        /// Indices, e.g. `1 2` or `1,2`.
+        #[arg(value_delimiter = ',', required_unless_present = "all")]
+        gpus: Vec<u32>,
+
+        /// Renew all of your leases on this machine.
+        #[arg(long, conflicts_with = "gpus")]
+        all: bool,
+
+        /// Expire the leases H hours from now.
+        #[arg(long, default_value_t = 12.0, value_name = "H")]
+        hours: f64,
     },
 
     /// Hold GPUs for the lifetime of a command.
@@ -178,15 +195,16 @@ struct Terms {
     cmd: Option<String>,
 }
 
-/// What a release did to one GPU's lease.
+/// What a release or renewal did to one GPU's lease.
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    Released,
+    Done,
     NoLease,
     NoSuchGpu,
     OtherUser(String),
     OtherHost(String),
     RunningJob { pid: u32, note: Option<String> },
+    NoExpiry,
     Stuck(String),
 }
 
@@ -444,55 +462,112 @@ fn release_one(
         return Outcome::Stuck(format!("cannot stop its holder, PID {}: {e}", holder.pid));
     }
     match dir.wait_free(lock, gpu, Duration::from_secs(5)) {
-        Ok(true) => Outcome::Released,
+        Ok(true) => Outcome::Done,
         Ok(false) => Outcome::Stuck(format!("its holder, PID {}, kept the lock", holder.pid)),
         Err(e) => fail(e),
     }
 }
 
-fn release(dir: &LeaseDir, caller: &Caller, mut named: Vec<u32>, all: bool) {
+/// Move the expiry of `gpu`'s lease to `hours` from now. Its holder reads the
+/// new expiry within a second.
+fn renew_one(dir: &LeaseDir, lock: &DirLock, caller: &Caller, gpu: &Gpu, hours: f64) -> Outcome {
+    if !dir.is_leased(lock, gpu).unwrap_or_else(|e| fail(e)) {
+        return Outcome::NoLease;
+    }
+    let Some(mut lease) = dir.lease(gpu) else {
+        return Outcome::Stuck("its record cannot be read".into());
+    };
+    if let Some(refused) = refusal(&lease, caller, false, &HashSet::new()) {
+        return refused;
+    }
+    if lease.expires_at.is_none() {
+        return Outcome::NoExpiry;
+    }
+    lease.expires_at = Some(now() + hours * 3600.0);
+    dir.rewrite(lock, gpu, &lease).unwrap_or_else(|e| fail(e));
+    Outcome::Done
+}
+
+/// The GPUs that `release` or `renew` acts on: those named, or with `all`
+/// every GPU whose lease the caller holds on this machine.
+fn targets<'a>(
+    dir: &LeaseDir,
+    lock: &DirLock,
+    caller: &Caller,
+    gpus: &'a [Gpu],
+    mut named: Vec<u32>,
+    all: bool,
+) -> Vec<(u32, Option<&'a Gpu>)> {
+    if all {
+        let mine = |gpu: &&Gpu| {
+            dir.is_leased(lock, gpu).unwrap_or_else(|e| fail(e))
+                && dir
+                    .lease(gpu)
+                    .is_some_and(|lease| lease.uid == caller.uid && lease.host == caller.host)
+        };
+        return gpus
+            .iter()
+            .filter(mine)
+            .map(|gpu| (gpu.index, Some(gpu)))
+            .collect();
+    }
+    named.sort_unstable();
+    named.dedup();
+    named
+        .iter()
+        .map(|&idx| (idx, gpus.iter().find(|gpu| gpu.index == idx)))
+        .collect()
+}
+
+/// Print what `release` or `renew` did to GPU `idx`. `done` names the change
+/// in the past tense, such as "released".
+fn print_outcome(idx: u32, outcome: Outcome, done: &str) {
+    match outcome {
+        Outcome::Done => eprintln!("GPU {idx}: {done}"),
+        Outcome::NoLease => eprintln!("GPU {idx}: no lease"),
+        Outcome::NoSuchGpu => eprintln!("GPU {idx}: no such GPU"),
+        Outcome::OtherUser(user) => eprintln!("GPU {idx}: held by {user}, not {done}"),
+        Outcome::OtherHost(host) => eprintln!("GPU {idx}: held on {host}, not {done}"),
+        Outcome::RunningJob { pid, note } => eprintln!(
+            "GPU {idx}: held by running PID {pid} (`{}`), not {done}; \
+             release {idx} by index to take it anyway",
+            note.unwrap_or_default()
+        ),
+        Outcome::NoExpiry => {
+            eprintln!("GPU {idx}: ends with its process, so it has no expiry to renew")
+        }
+        Outcome::Stuck(why) => eprintln!("GPU {idx}: not {done}; {why}"),
+    }
+}
+
+fn release(dir: &LeaseDir, caller: &Caller, named: Vec<u32>, all: bool) {
     let gpus = gpus();
     let lineage = lineage();
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
-    let mine = |gpu: &&Gpu| {
-        dir.is_leased(&lock, gpu).unwrap_or_else(|e| fail(e))
-            && dir
-                .lease(gpu)
-                .is_some_and(|lease| lease.uid == caller.uid && lease.host == caller.host)
-    };
-    let targets: Vec<(u32, Option<&Gpu>)> = if all {
-        gpus.iter()
-            .filter(mine)
-            .map(|gpu| (gpu.index, Some(gpu)))
-            .collect()
-    } else {
-        named.sort_unstable();
-        named
-            .iter()
-            .map(|&idx| (idx, gpus.iter().find(|gpu| gpu.index == idx)))
-            .collect()
-    };
+    let targets = targets(dir, &lock, caller, &gpus, named, all);
     if targets.is_empty() {
         eprintln!("gpu-lease: no leases of yours to release.");
     }
     for (idx, gpu) in targets {
-        let outcome = match gpu {
-            Some(gpu) => release_one(dir, &lock, caller, gpu, all, &lineage),
-            None => Outcome::NoSuchGpu,
-        };
-        match outcome {
-            Outcome::Released => eprintln!("GPU {idx}: released"),
-            Outcome::NoLease => eprintln!("GPU {idx}: no lease"),
-            Outcome::NoSuchGpu => eprintln!("GPU {idx}: no such GPU"),
-            Outcome::OtherUser(user) => eprintln!("GPU {idx}: held by {user}, not released"),
-            Outcome::OtherHost(host) => eprintln!("GPU {idx}: held on {host}, not released"),
-            Outcome::RunningJob { pid, note } => eprintln!(
-                "GPU {idx}: held by running PID {pid} (`{}`), not released; \
-                 release {idx} by index to take it anyway",
-                note.unwrap_or_default()
-            ),
-            Outcome::Stuck(why) => eprintln!("GPU {idx}: not released; {why}"),
-        }
+        let outcome = gpu.map_or(Outcome::NoSuchGpu, |gpu| {
+            release_one(dir, &lock, caller, gpu, all, &lineage)
+        });
+        print_outcome(idx, outcome, "released");
+    }
+}
+
+fn renew(dir: &LeaseDir, caller: &Caller, named: Vec<u32>, all: bool, hours: f64) {
+    let gpus = gpus();
+    let lock = dir.lock().unwrap_or_else(|e| fail(e));
+    let targets = targets(dir, &lock, caller, &gpus, named, all);
+    if targets.is_empty() {
+        eprintln!("gpu-lease: no leases of yours to renew.");
+    }
+    for (idx, gpu) in targets {
+        let outcome = gpu.map_or(Outcome::NoSuchGpu, |gpu| {
+            renew_one(dir, &lock, caller, gpu, hours)
+        });
+        print_outcome(idx, outcome, "renewed");
     }
 }
 
@@ -546,6 +621,7 @@ fn main() {
         Action::Status => status(&dir, &caller),
         Action::Acquire { count, hours, pid } => acquire(&dir, &caller, &count, hours, pid),
         Action::Release { gpus, all } => release(&dir, &caller, gpus, all),
+        Action::Renew { gpus, all, hours } => renew(&dir, &caller, gpus, all, hours),
         Action::Run { count, cmd } => run(&dir, &caller, &count, &cmd),
         Action::Hold(_) => unreachable!("handled above"),
     }
@@ -616,6 +692,20 @@ mod tests {
         assert!(parse(&["release", "x"]).is_err());
         assert!(parse(&["release", "1", "--all"]).is_err());
         assert!(parse(&["release", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn renew_takes_indices_or_all_and_hours() {
+        let Action::Renew { gpus, all, hours } = parse(&["renew", "2,3", "--hours", "6"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((gpus, all, hours), (vec![2, 3], false, 6.0));
+        let Action::Renew { hours, .. } = parse(&["renew", "--all"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(hours, 12.0);
+        assert!(parse(&["renew"]).is_err());
     }
 
     #[test]
