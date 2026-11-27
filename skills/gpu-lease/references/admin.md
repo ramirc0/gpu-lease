@@ -41,6 +41,7 @@ Moving to a new directory MUST happen while no leases are held, since leases in 
 | `GPU-<uuid>.lock` | One per GPU. A lease is an `flock` on it, and the file records the lease as JSON. |
 | `.lock` | The lock that serializes every check-and-claim. |
 | `policy.json` | Reservations and claims by GPU UUID, such as `{"reserved": {"GPU-2890ceee-…": "maintenance"}, "claims": {"GPU-6393ad35-…": "alice"}}`, so each stays with its card when the driver renumbers the GPUs. `gpu-lease status --json` lists the UUIDs. Without the file, nothing is reserved or claimed. |
+| `policy.json.bak` | The policy before the last change. When `policy.json` was cut short, as by a writer that was killed, `gpu-lease` reads this instead. |
 | `audit.log` | One line per policy change, and per lease that takes a reserved or claimed GPU, with the time and the user. |
 
 `gpu-lease` creates every file with mode 0666, so the directory's mode alone decides who takes part. A file left without `rw-rw-rw-`, as by a process killed while it made the file, is opened up by the next command its owner or root runs. The directory is sticky, so users cannot delete each other's files.

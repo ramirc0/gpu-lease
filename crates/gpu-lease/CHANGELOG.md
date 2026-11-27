@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- `policy.json.bak` keeps the policy before the last change, and `gpu-lease` reads it when `policy.json` was cut short. Before, a cut-short policy stopped every command on the host.
 - A GPU whose lock file a user cannot open shows as `unusable` in `status`, with who can fix it, and claims skip it. Before, the error stopped the whole command.
 - Each command opens up files of the lease directory that lack `rw-rw-rw-`, when their owner or root runs it.
 - An error that names the mode, the owner and the fix when the lease directory is closed to the caller.

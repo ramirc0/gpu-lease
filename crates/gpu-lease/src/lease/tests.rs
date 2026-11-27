@@ -441,3 +441,31 @@ fn a_closed_lease_directory_says_who_can_open_it() {
         "{message}"
     );
 }
+
+#[test]
+fn a_policy_cut_short_falls_back_to_the_last_good_one() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let lock = dir.lock().unwrap();
+    let before = reserving(&[0]);
+    dir.set_policy(&lock, &before).unwrap();
+    dir.set_policy(&lock, &reserving(&[1])).unwrap();
+
+    fs::write(dir.path.join("policy.json"), "{\"reserved\": {\"GPU-").unwrap();
+
+    assert_eq!(dir.policy(&lock).unwrap(), before);
+    assert_eq!(mode(&dir.path.join("policy.json.bak")), 0o666);
+}
+
+#[test]
+fn a_policy_with_no_whole_copy_is_an_error() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let lock = dir.lock().unwrap();
+    fs::write(dir.path.join("policy.json"), "{").unwrap();
+    fs::write(dir.path.join("policy.json.bak"), "").unwrap();
+
+    let error = dir.policy(&lock).unwrap_err();
+
+    assert!(error.to_string().contains("policy.json"), "{error}");
+}

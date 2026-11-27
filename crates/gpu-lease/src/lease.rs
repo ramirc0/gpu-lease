@@ -187,6 +187,26 @@ fn open_shared(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// The policy in `path`, or `None` when the file is missing.
+fn read_policy(path: &Path) -> io::Result<Option<Policy>> {
+    let Some(mut file) = open_read(path)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(at(path))?;
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+}
+
+/// Replace the contents of the shared file at `path` with `value` as JSON.
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(value)? + "\n";
+    let file = open_shared(path)?;
+    file.set_len(0).map_err(at(path))?;
+    file.write_all_at(text.as_bytes(), 0).map_err(at(path))
+}
+
 fn write_lease(file: &File, lease: &Lease) -> io::Result<()> {
     let text = serde_json::to_string_pretty(lease)?;
     file.set_len(0)?;
@@ -315,33 +335,34 @@ impl LeaseDir {
         state
     }
 
-    /// The policy in this directory, or the default when it has none.
+    /// The policy in this directory, or the default when it has none. When
+    /// `policy.json` was cut short, as by a writer that was killed, this reads
+    /// `policy.json.bak` instead, which holds the policy before that change.
     ///
     /// # Errors
     ///
-    /// Fails when the policy file cannot be read or parsed.
+    /// Fails when neither file holds a whole policy.
     pub fn policy(&self, _lock: &DirLock) -> io::Result<Policy> {
-        let path = self.path.join("policy.json");
-        let Some(mut file) = open_read(&path)? else {
-            return Ok(Policy::default());
-        };
-        let mut text = String::new();
-        file.read_to_string(&mut text).map_err(at(&path))?;
-        serde_json::from_str(&text)
-            .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))
+        match read_policy(&self.path.join("policy.json")) {
+            Ok(policy) => Ok(policy.unwrap_or_default()),
+            Err(e) => match read_policy(&self.path.join("policy.json.bak")) {
+                Ok(Some(policy)) => Ok(policy),
+                _ => Err(e),
+            },
+        }
     }
 
-    /// Replace the policy in this directory.
+    /// Replace the policy in this directory. The policy it replaces goes to
+    /// `policy.json.bak` first, so one whole copy survives a write cut short.
     ///
     /// # Errors
     ///
-    /// Fails when the policy file cannot be written.
-    pub fn set_policy(&self, _lock: &DirLock, policy: &Policy) -> io::Result<()> {
-        let path = self.path.join("policy.json");
-        let text = serde_json::to_string_pretty(policy)? + "\n";
-        let file = open_shared(&path)?;
-        file.set_len(0).map_err(at(&path))?;
-        file.write_all_at(text.as_bytes(), 0).map_err(at(&path))
+    /// Fails when the current policy cannot be read or a file cannot be
+    /// written.
+    pub fn set_policy(&self, lock: &DirLock, policy: &Policy) -> io::Result<()> {
+        let current = self.policy(lock)?;
+        write_json(&self.path.join("policy.json.bak"), &current)?;
+        write_json(&self.path.join("policy.json"), policy)
     }
 
     /// Append `entry` to the audit log, after the time and `user`.
