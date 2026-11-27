@@ -93,7 +93,7 @@ enum Action {
         count: Count,
 
         /// Expire the lease after H hours.
-        #[arg(long, default_value_t = 12.0, value_name = "H")]
+        #[arg(long, default_value_t = 12.0, value_name = "H", value_parser = hours)]
         hours: f64,
 
         /// Tie the lease to this PID instead of an expiry.
@@ -129,7 +129,7 @@ enum Action {
         all: bool,
 
         /// Expire the leases H hours from now.
-        #[arg(long, default_value_t = 12.0, value_name = "H")]
+        #[arg(long, default_value_t = 12.0, value_name = "H", value_parser = hours)]
         hours: f64,
     },
 
@@ -295,6 +295,14 @@ enum Outcome {
     RunningJob { pid: u32, note: Option<String> },
     NoExpiry,
     Stuck(String),
+}
+
+/// A number of hours above 0 whose seconds fit a timestamp.
+fn hours(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(hours) if hours > 0.0 && (hours * 3600.0).is_finite() => Ok(hours),
+        _ => Err(format!("expected hours above 0; got {text:?}")),
+    }
 }
 
 /// A number of seconds, at least 0, or `inf`.
@@ -968,6 +976,15 @@ mod tests {
         assert_eq!(wait_of(&["run", "--wait", "inf", "--", "x"]), f64::INFINITY);
         assert!(parse(&["acquire", "--wait", "-1"]).is_err());
         assert!(parse(&["acquire", "--wait", "nan"]).is_err());
+    }
+
+    #[test]
+    fn hours_must_be_above_zero_and_finite() {
+        for bad in ["0", "-1", "inf", "nan", "1e306"] {
+            assert!(parse(&["acquire", "--hours", bad]).is_err(), "{bad}");
+            assert!(parse(&["renew", "--all", "--hours", bad]).is_err(), "{bad}");
+        }
+        assert!(parse(&["acquire", "--hours", "0.5"]).is_ok());
     }
 
     #[test]

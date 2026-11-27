@@ -100,6 +100,10 @@ impl fmt::Display for Override {
     }
 }
 
+/// The most GPUs a list may name. No machine has nearly this many, and the cap
+/// stops a typo such as `0-4000000000` from taking minutes and gigabytes.
+const MOST_GPUS: usize = 1024;
+
 /// GPU indices as a user writes them, such as `1,4-6`, kept in the order
 /// given and without repeats. A range may run down, as in `6-4`.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,9 +120,13 @@ impl FromStr for GpuList {
         };
         let mut gpus = Vec::new();
         for part in spec.split(',').filter(|part| !part.trim().is_empty()) {
+            let too_many = || format!("{spec:?} names more than {MOST_GPUS} GPUs");
             let range: Vec<u32> = match part.split_once('-') {
                 Some((from, to)) => {
                     let (from, to) = (index(from)?, index(to)?);
+                    if from.abs_diff(to) as usize >= MOST_GPUS {
+                        return Err(too_many());
+                    }
                     if from <= to {
                         (from..=to).collect()
                     } else {
@@ -129,6 +137,9 @@ impl FromStr for GpuList {
             };
             for gpu in range {
                 if !gpus.contains(&gpu) {
+                    if gpus.len() == MOST_GPUS {
+                        return Err(too_many());
+                    }
                     gpus.push(gpu);
                 }
             }
@@ -233,6 +244,12 @@ mod tests {
         let policy: Policy = serde_json::from_str(r#"{"claims": {"GPU-3": "bob"}}"#).unwrap();
         assert!(policy.reserved.is_empty());
         assert_eq!(policy.claims["GPU-3"], "bob");
+    }
+
+    #[test]
+    fn a_huge_range_is_refused_at_once() {
+        assert!("0-4000000000".parse::<GpuList>().is_err());
+        assert!("4000000000-0".parse::<GpuList>().is_err());
     }
 
     #[test]

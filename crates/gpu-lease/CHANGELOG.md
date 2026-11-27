@@ -29,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- `--hours` must be above 0 and fit a timestamp. Before, 0 or a negative value made a lease that expired at once, after `acquire` had printed its GPUs.
+- A GPU list that names more than 1024 GPUs is refused. Before, a typo such as `0-4000000000` took minutes and gigabytes.
 - A caller that waits across an upgrade of `gpu-lease` still starts its holders. Before, it failed just after winning its GPUs.
 
 ### Security
