@@ -1,6 +1,7 @@
 //! Reservations and claims: which GPUs each user may lease.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,54 @@ impl Policy {
                 Some(Barrier::ClaimedBy(owner.clone()))
             }
             _ => None,
+        }
+    }
+
+    /// What `user` sets aside by taking GPU `gpu`, with `reason` as the
+    /// reason given.
+    pub fn overrides(&self, gpu: u32, user: &str, reason: Option<&str>) -> Vec<Override> {
+        let mut overrides = Vec::new();
+        if let Some(note) = self.reserved.get(&gpu) {
+            overrides.push(Override::Reservation {
+                note: note.clone(),
+                reason: reason.map(String::from),
+            });
+        }
+        if let Some(owner) = self.claims.get(&gpu).filter(|owner| *owner != user) {
+            overrides.push(Override::Claim {
+                owner: owner.clone(),
+                reason: reason.unwrap_or_default().to_string(),
+            });
+        }
+        overrides
+    }
+}
+
+/// Policy that a lease set aside to take its GPU, and why.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Override {
+    /// Another user's claim, taken with `--ignore-claims`.
+    Claim { owner: String, reason: String },
+    /// A reservation, taken with `--allow-reserved` or around it with
+    /// GPU_LEASE_RESERVED.
+    Reservation {
+        note: String,
+        reason: Option<String>,
+    },
+}
+
+impl fmt::Display for Override {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Override::Claim { owner, reason } => write!(f, "{owner}'s claim: {reason}"),
+            Override::Reservation { note, reason } => {
+                write!(f, "the reservation \"{note}\"")?;
+                match reason {
+                    Some(reason) => write!(f, ": {reason}"),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -137,6 +186,49 @@ mod tests {
         assert_eq!(policy().barrier(4, "alice", false, false), None);
         assert_eq!(policy().barrier(4, "bob", false, true), None);
         assert_eq!(policy().barrier(5, "bob", false, false), None);
+    }
+
+    #[test]
+    fn taking_a_gpu_overrides_its_reservation_and_another_users_claim() {
+        let both = Policy {
+            reserved: BTreeMap::from([(4, "maintenance".into())]),
+            ..policy()
+        };
+
+        assert_eq!(
+            both.overrides(4, "bob", Some("deadline")),
+            [
+                Override::Reservation {
+                    note: "maintenance".into(),
+                    reason: Some("deadline".into())
+                },
+                Override::Claim {
+                    owner: "alice".into(),
+                    reason: "deadline".into()
+                },
+            ]
+        );
+        assert_eq!(policy().overrides(4, "alice", None), [], "your own claim");
+        assert_eq!(policy().overrides(5, "bob", None), []);
+    }
+
+    #[test]
+    fn an_override_reads_as_what_was_set_aside_and_why() {
+        let claim = Override::Claim {
+            owner: "alice".into(),
+            reason: "deadline".into(),
+        };
+        let reservation = Override::Reservation {
+            note: "maintenance".into(),
+            reason: None,
+        };
+
+        assert_eq!(claim.to_string(), "alice's claim: deadline");
+        assert_eq!(reservation.to_string(), "the reservation \"maintenance\"");
+        assert_eq!(
+            serde_json::to_value(&reservation).unwrap(),
+            serde_json::json!({"kind": "reservation", "note": "maintenance", "reason": null})
+        );
     }
 
     #[test]

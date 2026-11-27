@@ -6,7 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `audit.log` records every lease that takes a reserved GPU, through `--allow-reserved` or `GPU_LEASE_RESERVED`, with `--reason` when given.
+
 ### Changed
+
+- Leases list the reservations and claims they overrode under `overrides`, in place of `overrode`. This changes `status --json`.
 
 - The lease directory is fixed when `gpu-lease` is built, from `GPU_LEASE_DIR`, and defaults to `/scratch/gpu-lease`.
 

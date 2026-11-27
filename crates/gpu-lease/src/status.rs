@@ -198,9 +198,11 @@ fn row(caller: &Caller, gpu: &Gpu, policy: &Policy, doing: &GpuState) -> Row {
                 (None, Some(at)) => format!(" (expires in {})", span(at - now())),
                 (None, None) => String::new(),
             };
-            let overrode = lease.overrode.as_ref().map_or(String::new(), |taken| {
-                format!(" (took {}'s claim: {})", taken.owner, taken.reason)
-            });
+            let overrode: String = lease
+                .overrides
+                .iter()
+                .map(|taken| format!(" (overrode {taken})"))
+                .collect();
             let mine = lease.uid == caller.uid && lease.host == caller.host;
             let paint = if mine { Paint::Cyan } else { Paint::Yellow };
             (
@@ -280,7 +282,8 @@ mod tests {
 
     use super::*;
     use crate::gpu::Memory;
-    use crate::lease::{Lease, Override};
+    use crate::lease::Lease;
+    use crate::policy::Override;
 
     fn caller() -> Caller {
         Caller {
@@ -317,7 +320,7 @@ mod tests {
             cmd: None,
             acquired_at: now() - 125.0,
             expires_at: Some(now() + 3700.0),
-            overrode: None,
+            overrides: Vec::new(),
         }
     }
 
@@ -440,12 +443,18 @@ mod tests {
     }
 
     #[test]
-    fn a_lease_that_took_a_claim_says_whose_and_why() {
+    fn a_lease_says_what_policy_it_overrode_and_why() {
         let mut taken = lease("urgent run");
-        taken.overrode = Some(Override {
-            owner: "alice".into(),
-            reason: "deadline".into(),
-        });
+        taken.overrides = vec![
+            Override::Reservation {
+                note: "maintenance".into(),
+                reason: None,
+            },
+            Override::Claim {
+                owner: "alice".into(),
+                reason: "deadline".into(),
+            },
+        ];
         let state = State::from([(0, GpuState::Leased(Some(taken)))]);
 
         let text = table(
@@ -457,7 +466,10 @@ mod tests {
             false,
         );
 
-        assert!(text.contains("(took alice's claim: deadline)"), "{text}");
+        assert!(
+            text.contains("urgent run (expires in 1h01m) (overrode the reservation \"maintenance\") (overrode alice's claim: deadline)"),
+            "{text}"
+        );
     }
 
     #[test]

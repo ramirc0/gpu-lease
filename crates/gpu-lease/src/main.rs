@@ -22,7 +22,7 @@ use nix::unistd::{Uid, User, gethostname};
 
 use gpu::Gpu;
 use holder::HoldArgs;
-use lease::{DirLock, Lease, LeaseDir, Locked, Override, State, Want, now};
+use lease::{DirLock, Lease, LeaseDir, Locked, State, Want, now};
 use policy::{Barrier, GpuList, Policy};
 use process::{Process, lineage};
 
@@ -40,8 +40,9 @@ use process::{Process, lineage};
 ///
 /// The policy reserves GPUs for everyone (GPU 0 by default) and claims GPUs
 /// for one user. `reserve` and `claim` change it, and every change goes to
-/// the audit log in the lease directory. GPU_LEASE_RESERVED overrides the
-/// reservations for one caller.
+/// the audit log in the lease directory. So does every lease that takes a
+/// reserved or claimed GPU. GPU_LEASE_RESERVED overrides the reservations for
+/// one caller.
 ///
 /// Every user on a machine shares one lease directory. It is fixed when
 /// gpu-lease is built, from GPU_LEASE_DIR, and defaults to /scratch/gpu-lease.
@@ -217,7 +218,8 @@ struct Count {
     #[arg(long)]
     note: Option<String>,
 
-    /// Also lease reserved GPUs. Only with the user's explicit say-so.
+    /// Also lease reserved GPUs. Only with the user's explicit say-so. Goes
+    /// to the audit log, with --reason if given.
     #[arg(long)]
     allow_reserved: bool,
 
@@ -226,8 +228,8 @@ struct Count {
     #[arg(long, requires = "reason")]
     ignore_claims: bool,
 
-    /// Why --ignore-claims is needed.
-    #[arg(long, requires = "ignore_claims")]
+    /// Why --ignore-claims or --allow-reserved is needed.
+    #[arg(long)]
     reason: Option<String>,
 }
 
@@ -309,10 +311,15 @@ fn fail(msg: impl Display) -> ! {
     exit(1)
 }
 
-/// The lease directory's policy, with its reservations replaced by
+/// The policy that every user on this machine shares.
+fn shared_policy(dir: &LeaseDir, lock: &DirLock) -> Policy {
+    dir.policy(lock).unwrap_or_else(|e| fail(e))
+}
+
+/// `shared` as this caller applies it: its reservations are replaced by
 /// GPU_LEASE_RESERVED when that is set.
-fn policy(dir: &LeaseDir, lock: &DirLock) -> Policy {
-    let mut policy = dir.policy(lock).unwrap_or_else(|e| fail(e));
+fn effective(shared: &Policy) -> Policy {
+    let mut policy = shared.clone();
     if let Ok(list) = std::env::var("GPU_LEASE_RESERVED") {
         policy.reserved = list
             .split(',')
@@ -384,7 +391,7 @@ fn colors(stream: &impl IsTerminal) -> bool {
 /// The policy and what each GPU is doing, read under the directory's lock.
 fn snapshot(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu]) -> (Policy, State) {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
-    let policy = policy(dir, &lock);
+    let policy = effective(&shared_policy(dir, &lock));
     let state = dir
         .state(&lock, gpus, &policy, &caller.user)
         .unwrap_or_else(|e| fail(e));
@@ -403,6 +410,9 @@ fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], policy: &Policy, state:
 /// Claim GPUs and start the processes that hold them, retrying for up to
 /// --wait seconds. Exits 1 having claimed none when the wait runs out.
 fn take(dir: &LeaseDir, caller: &Caller, count: &Count, terms: &Terms) -> Vec<u32> {
+    if count.reason.is_some() && !count.ignore_claims && !count.allow_reserved {
+        fail("--reason explains --ignore-claims or --allow-reserved, so it needs one of them");
+    }
     let start = Instant::now();
     let mut waiting = false;
     loop {
@@ -445,7 +455,8 @@ fn try_take(
     terms: &Terms,
 ) -> Result<Vec<u32>, (Policy, State)> {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
-    let policy = policy(dir, &lock);
+    let shared = shared_policy(dir, &lock);
+    let policy = effective(&shared);
     let barrier = |gpu: &Gpu| {
         policy.barrier(
             gpu.index,
@@ -488,19 +499,9 @@ fn try_take(
     let acquired_at = now();
     let mut holders = Vec::new();
     for locked in &claim {
-        let overrode = policy
-            .claims
-            .get(&locked.index)
-            .filter(|owner| **owner != caller.user)
-            .map(|owner| Override {
-                owner: owner.clone(),
-                reason: count.reason.clone().unwrap_or_default(),
-            });
-        if let Some(taken) = &overrode {
-            let entry = format!(
-                "took GPU {} from {}'s claim: {}",
-                locked.index, taken.owner, taken.reason
-            );
+        let overrides = shared.overrides(locked.index, &caller.user, count.reason.as_deref());
+        for taken in &overrides {
+            let entry = format!("took GPU {}, overriding {taken}", locked.index);
             dir.audit(&lock, &caller.user, &entry)
                 .unwrap_or_else(|e| fail(e));
         }
@@ -514,7 +515,7 @@ fn try_take(
             cmd: terms.cmd.clone(),
             acquired_at,
             expires_at: terms.lifetime.map(|seconds| acquired_at + seconds),
-            overrode,
+            overrides,
         };
         match start_holder(locked, lease) {
             Ok(holder) => holders.push(holder),
@@ -929,9 +930,9 @@ mod tests {
     }
 
     #[test]
-    fn ignoring_claims_needs_a_reason_and_a_reason_needs_it() {
+    fn ignoring_claims_needs_a_reason() {
         assert!(parse(&["acquire", "--ignore-claims"]).is_err());
-        assert!(parse(&["run", "--reason", "x", "--", "true"]).is_err());
+        assert!(parse(&["acquire", "--allow-reserved", "--reason", "debug"]).is_ok());
         let Action::Acquire { count, .. } =
             parse(&["acquire", "--ignore-claims", "--reason", "deadline"]).unwrap()
         else {
@@ -1058,7 +1059,7 @@ mod tests {
             cmd: None,
             acquired_at: now(),
             expires_at: None,
-            overrode: None,
+            overrides: Vec::new(),
         }
     }
 

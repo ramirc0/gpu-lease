@@ -38,7 +38,7 @@ fn lease(note: &str) -> Lease {
         cmd: None,
         acquired_at: now(),
         expires_at: Some(now() + 60.0),
-        overrode: None,
+        overrides: Vec::new(),
     }
 }
 

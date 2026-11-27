@@ -455,12 +455,12 @@ fn ignoring_claims_takes_a_claimed_gpu_and_logs_why() {
     assert_eq!(refused.status.code(), Some(1));
     assert_eq!(stdout(&taken), "1\n", "{}", stderr(&taken));
     assert_eq!(
-        lease["overrode"],
-        json!({"owner": "root", "reason": "deadline"})
+        lease["overrides"],
+        json!([{"kind": "claim", "owner": "root", "reason": "deadline"}])
     );
     let log = audit_log(&machine);
     assert!(
-        log.contains("took GPU 1 from root's claim: deadline"),
+        log.contains("took GPU 1, overriding root's claim: deadline"),
         "{log}"
     );
 }
@@ -572,4 +572,52 @@ fn wait_gives_up_when_its_time_runs_out() {
         stderr(&out)
     );
     assert!(start.elapsed() >= Duration::from_secs(1));
+}
+
+#[test]
+fn taking_a_reserved_gpu_is_logged_with_or_without_a_reason() {
+    let machine = Machine::new(2);
+    let take = ["acquire", "--hours", "0.01", "--gpu", "0"];
+
+    let why = machine.run(&[&take[..], &["--allow-reserved", "--reason", "debug"]].concat());
+    let lease = machine.gpu(0)["lease"].clone();
+    machine.run(&["release", "0"]);
+    let bare = machine.run(&[&take[..], &["--allow-reserved"]].concat());
+    machine.run(&["release", "0"]);
+    let around = machine
+        .command(&take)
+        .env("GPU_LEASE_RESERVED", "")
+        .output()
+        .unwrap();
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(stdout(&why), "0\n", "{}", stderr(&why));
+    assert_eq!(
+        lease["overrides"],
+        json!([{"kind": "reservation", "note": "reserved by default", "reason": "debug"}])
+    );
+    assert_eq!(
+        (stdout(&bare).as_str(), stdout(&around).as_str()),
+        ("0\n", "0\n")
+    );
+    let log = audit_log(&machine);
+    let taken: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("took GPU 0"))
+        .collect();
+    assert_eq!(taken.len(), 3, "{log}");
+    assert!(taken[0].ends_with("overriding the reservation \"reserved by default\": debug"));
+    assert!(taken[1].ends_with("overriding the reservation \"reserved by default\""));
+    assert!(taken[2].ends_with("overriding the reservation \"reserved by default\""));
+}
+
+#[test]
+fn a_reason_needs_a_flag_that_overrides_policy() {
+    let machine = Machine::new(2);
+
+    let out = machine.run(&["acquire", "--reason", "just because"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("--reason explains --ignore-claims or --allow-reserved"));
+    assert_eq!(machine.state(1), "free");
 }

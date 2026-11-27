@@ -41,7 +41,7 @@ Moving to a new directory MUST happen while no leases are held, since leases in 
 | `GPU-<uuid>.lock` | One per GPU. A lease is an `flock` on it, and the file records the lease as JSON. |
 | `.lock` | The lock that serializes every check-and-claim. |
 | `policy.json` | Reservations and claims, such as `{"reserved": {"0": "maintenance"}, "claims": {"4": "alice"}}`. Without it, GPU 0 is reserved. |
-| `audit.log` | One line per policy change or claim override, with the time and the user. |
+| `audit.log` | One line per policy change, and per lease that takes a reserved or claimed GPU, with the time and the user. |
 
 `gpu-lease` creates every file with mode 0666, so the directory's mode alone decides who takes part. The directory is sticky, so users cannot delete each other's files.
 

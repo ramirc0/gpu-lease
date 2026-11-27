@@ -72,7 +72,7 @@ gpu-lease reserve 0 --note "maintenance"
 gpu-lease unreserve 0
 ```
 
-Every policy change goes to `audit.log` in the lease directory. So does every lease that takes a claimed GPU with `--ignore-claims --reason TEXT`.
+Every policy change goes to `audit.log` in the lease directory. So does every lease that takes a reserved or claimed GPU.
 
 ## When Something Fails
 

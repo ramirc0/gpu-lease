@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::Gpu;
-use crate::policy::Policy;
+use crate::policy::{Override, Policy};
 use crate::process::Process;
 
 /// Who holds a lease, for what, and until when. Every lock file of the lease
@@ -35,16 +35,9 @@ pub struct Lease {
     pub cmd: Option<String>,
     pub acquired_at: f64,
     pub expires_at: Option<f64>,
-    /// The claim this lease took the GPU from, if it overrode one.
+    /// Policy that this lease set aside to take its GPU.
     #[serde(default)]
-    pub overrode: Option<Override>,
-}
-
-/// A claim that a lease overrode with `--ignore-claims`, and why.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Override {
-    pub owner: String,
-    pub reason: String,
+    pub overrides: Vec<Override>,
 }
 
 /// What a GPU is doing. A lease whose record cannot be read is
