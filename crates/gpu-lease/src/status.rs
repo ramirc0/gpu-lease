@@ -1,13 +1,17 @@
-//! What `status` shows.
+//! What `status` shows: a table for people and JSON for scripts.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use crate::Caller;
 use crate::gpu::Gpu;
-use crate::lease::{self, GpuState, State};
+use crate::lease::{self, GpuState, State, now};
 use crate::process;
+
+/// The widest a command line of an unleased process gets in the table.
+const COMMAND_WIDTH: usize = 60;
 
 /// The word for what a GPU is doing.
 pub fn name(state: &GpuState) -> &'static str {
@@ -56,4 +60,340 @@ pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], state: &State) -> Value {
         "gpus": gpus,
         "free": lease::free(state),
     })
+}
+
+/// The status table for people: a title line, one row per GPU, and a footer
+/// that counts the free GPUs.
+///
+/// Scripts written for the Python `gpu-lease` grep the footer with
+/// `^[0-9]+ free` and count rows that hold a lease's note, so a row keeps its
+/// note whole and the footer keeps its form and color.
+pub fn table(caller: &Caller, dir: &Path, gpus: &[Gpu], state: &State, color: bool) -> String {
+    let rows: Vec<Row> = gpus
+        .iter()
+        .map(|gpu| row(caller, gpu, &state[&gpu.index]))
+        .collect();
+    let header = Row {
+        cells: ["GPU", "STATE", "USER", "SINCE", "MEMORY", "UTIL"].map(String::from),
+        details: "DETAILS".into(),
+        paint: Paint::Bold,
+    };
+    let mut widths = [0; 6];
+    for row in std::iter::once(&header).chain(&rows) {
+        for (width, cell) in widths.iter_mut().zip(&row.cells) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+
+    let mut lines = vec![title(caller, dir, gpus), String::new()];
+    for row in std::iter::once(&header).chain(&rows) {
+        let is_header = row.paint == Paint::Bold;
+        let paint = |text: String, painted: bool| {
+            if painted && color {
+                row.paint.apply(&text)
+            } else {
+                text
+            }
+        };
+        let mut line = String::new();
+        for (i, (cell, width)) in row.cells.iter().zip(widths).enumerate() {
+            line.push_str(&paint(format!("{cell:width$}  "), is_header || i == 1));
+        }
+        line.push_str(&paint(row.details.clone(), is_header));
+        lines.push(line.trim_end().to_string());
+    }
+    let free = lease::free(state);
+    let listed = if free.is_empty() {
+        "none".to_string()
+    } else {
+        free.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    lines.push(String::new());
+    lines.push(format!("{} free: {listed}", free.len()));
+    lines.join("\n") + "\n"
+}
+
+/// The machine, its GPU models and the lease directory.
+fn title(caller: &Caller, dir: &Path, gpus: &[Gpu]) -> String {
+    let mut models: BTreeMap<&str, usize> = BTreeMap::new();
+    for gpu in gpus {
+        *models.entry(gpu.name.as_str()).or_default() += 1;
+    }
+    let models: Vec<String> = models
+        .iter()
+        .map(|(model, count)| format!("{count} × {model}"))
+        .collect();
+    format!(
+        "{}: {}, leases in {}",
+        caller.host,
+        models.join(", "),
+        dir.display()
+    )
+}
+
+/// One GPU's line of the table.
+struct Row {
+    cells: [String; 6],
+    details: String,
+    paint: Paint,
+}
+
+/// The ANSI color of a row's state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Paint {
+    Bold,
+    Green,
+    Cyan,
+    Yellow,
+    Red,
+    Dim,
+}
+
+impl Paint {
+    fn apply(self, text: &str) -> String {
+        let code = match self {
+            Paint::Bold => 1,
+            Paint::Green => 32,
+            Paint::Cyan => 36,
+            Paint::Yellow => 33,
+            Paint::Red => 31,
+            Paint::Dim => 2,
+        };
+        format!("\x1b[{code}m{text}\x1b[0m")
+    }
+}
+
+fn row(caller: &Caller, gpu: &Gpu, doing: &GpuState) -> Row {
+    let none = || "-".to_string();
+    let (user, since, details, paint) = match doing {
+        GpuState::Leased(Some(lease)) => {
+            let user = if lease.host == caller.host {
+                lease.user.clone()
+            } else {
+                format!("{}@{}", lease.user, lease.host)
+            };
+            let purpose = [&lease.note, &lease.cmd]
+                .into_iter()
+                .flatten()
+                .find(|s| !s.is_empty())
+                .map_or("?", String::as_str);
+            let ends = match (lease.job, lease.expires_at) {
+                (Some(job), _) => format!(" (ends with PID {})", job.pid),
+                (None, Some(at)) => format!(" (expires in {})", span(at - now())),
+                (None, None) => String::new(),
+            };
+            let mine = lease.uid == caller.uid && lease.host == caller.host;
+            let paint = if mine { Paint::Cyan } else { Paint::Yellow };
+            (
+                user,
+                span(now() - lease.acquired_at),
+                format!("{purpose}{ends}"),
+                paint,
+            )
+        }
+        GpuState::Leased(None) => (none(), none(), "details unavailable".into(), Paint::Yellow),
+        GpuState::Busy(pids) => {
+            let mut owners: Vec<String> = Vec::new();
+            for &pid in pids {
+                let owner = process::owner(pid).unwrap_or_else(|| "?".into());
+                if !owners.contains(&owner) {
+                    owners.push(owner);
+                }
+            }
+            let first = pids[0];
+            let command = process::command(first).unwrap_or_else(|| "?".into());
+            let mut details = format!("PID {first}: {}", clip(&command, COMMAND_WIDTH));
+            if pids.len() > 1 {
+                details.push_str(&format!(", +{} more", pids.len() - 1));
+            }
+            (owners.join(","), none(), details, Paint::Red)
+        }
+        GpuState::Reserved => (none(), none(), String::new(), Paint::Dim),
+        GpuState::Free => (none(), none(), String::new(), Paint::Green),
+    };
+    let memory = gpu.memory.map_or_else(none, |memory| {
+        let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+        format!("{:.1}/{:.0} GiB", gib(memory.used), gib(memory.total))
+    });
+    let utilization = gpu.utilization.map_or_else(none, |u| format!("{u}%"));
+    Row {
+        cells: [
+            gpu.index.to_string(),
+            name(doing).to_string(),
+            user,
+            since,
+            memory,
+            utilization,
+        ],
+        details,
+        paint,
+    }
+}
+
+/// A span of seconds, coarsened for reading: `45s`, `12m`, `3h05m`, `2d04h`.
+fn span(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+        _ => format!("{}d{:02}h", s / 86400, s % 86400 / 3600),
+    }
+}
+
+/// `text` cut to `width` characters, ending in an ellipsis when cut.
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(width - 1).collect();
+    format!("{kept}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+    use crate::gpu::Memory;
+    use crate::lease::Lease;
+
+    fn caller() -> Caller {
+        Caller {
+            uid: 1000,
+            user: "me".into(),
+            host: "here".into(),
+        }
+    }
+
+    fn gpus(n: u32) -> Vec<Gpu> {
+        (0..n)
+            .map(|index| Gpu {
+                index,
+                uuid: format!("GPU-{index}"),
+                name: "Fake GPU".into(),
+                memory: Some(Memory {
+                    used: 3 << 30,
+                    total: 16 << 30,
+                }),
+                utilization: Some(42),
+                processes: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn lease(note: &str) -> Lease {
+        Lease {
+            user: "bob".into(),
+            uid: 2000,
+            host: "here".into(),
+            holder: None,
+            job: None,
+            note: Some(note.into()),
+            cmd: None,
+            acquired_at: now() - 125.0,
+            expires_at: Some(now() + 3700.0),
+        }
+    }
+
+    fn render(state: State, color: bool) -> String {
+        table(&caller(), Path::new("/leases"), &gpus(4), &state, color)
+    }
+
+    fn mixed() -> State {
+        State::from([
+            (0, GpuState::Reserved),
+            (1, GpuState::Free),
+            (
+                2,
+                GpuState::Leased(Some(lease("design (2026-impossible-designs)"))),
+            ),
+            (3, GpuState::Free),
+        ])
+    }
+
+    #[test]
+    fn the_footer_keeps_the_form_scripts_grep() {
+        let text = render(mixed(), true);
+
+        assert!(text.ends_with("\n\n2 free: 1,3\n"), "{text}");
+    }
+
+    #[test]
+    fn a_lease_row_shows_who_since_when_and_until_when() {
+        let text = render(mixed(), false);
+        let row = text.lines().find(|line| line.starts_with('2')).unwrap();
+
+        assert!(row.contains("leased"), "{row}");
+        assert!(row.contains("bob"), "{row}");
+        assert!(row.contains("2m"), "{row}");
+        assert!(row.contains("3.0/16 GiB"), "{row}");
+        assert!(row.contains("42%"), "{row}");
+        assert!(
+            row.ends_with("design (2026-impossible-designs) (expires in 1h01m)"),
+            "{row}"
+        );
+    }
+
+    #[test]
+    fn a_long_note_stays_whole_on_one_row() {
+        let note = format!("{} (my-project)", "x".repeat(200));
+        let state = State::from([(0, GpuState::Leased(Some(lease(&note))))]);
+
+        let text = table(&caller(), Path::new("/l"), &gpus(1), &state, false);
+
+        assert_eq!(text.lines().filter(|line| line.contains(&note)).count(), 1);
+    }
+
+    #[test]
+    fn color_marks_only_the_state_and_header() {
+        let plain = render(mixed(), false);
+        let colored = render(mixed(), true);
+
+        assert!(!plain.contains('\x1b'));
+        assert!(colored.contains("\x1b[32mfree"), "{colored}");
+        assert!(colored.contains("\x1b[33mleased"), "{colored}");
+        assert!(
+            colored
+                .lines()
+                .last()
+                .is_some_and(|line| !line.contains('\x1b'))
+        );
+    }
+
+    #[test]
+    fn an_unleased_process_shows_its_owner_and_a_clipped_command() {
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 30; :", &"a".repeat(100)])
+            .spawn()
+            .unwrap();
+        let mut list = gpus(1);
+        list[0].processes = vec![child.id(), 1];
+        let state = State::from([(0, GpuState::Busy(list[0].processes.clone()))]);
+
+        let text = table(&caller(), Path::new("/l"), &list, &state, false);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let row = text.lines().find(|line| line.starts_with('0')).unwrap();
+        let me = process::owner(std::process::id()).unwrap();
+        assert!(row.contains(&format!("{me},root")), "{row}");
+        assert!(
+            row.contains(&format!("PID {}: sh -c sleep 30; : aaa", child.id())),
+            "{row}"
+        );
+        assert!(row.contains("…, +1 more"), "{row}");
+    }
+
+    #[test]
+    fn spans_coarsen_with_length() {
+        assert_eq!(span(-5.0), "0s");
+        assert_eq!(span(59.9), "59s");
+        assert_eq!(span(754.0), "12m");
+        assert_eq!(span(3.0 * 3600.0 + 5.0 * 60.0), "3h05m");
+        assert_eq!(span(2.0 * 86400.0 + 4.0 * 3600.0), "2d04h");
+    }
 }

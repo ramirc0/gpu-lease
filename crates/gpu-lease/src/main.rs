@@ -8,7 +8,7 @@ mod status;
 
 use std::collections::HashSet;
 use std::fmt::Display;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -20,7 +20,7 @@ use nix::unistd::{Uid, User, gethostname};
 
 use gpu::Gpu;
 use holder::HoldArgs;
-use lease::{DirLock, GpuState, Lease, LeaseDir, Locked, State, Want, now};
+use lease::{DirLock, Lease, LeaseDir, Locked, State, Want, now};
 use process::{Process, lineage};
 
 /// Claim GPUs atomically so concurrent jobs do not collide.
@@ -281,37 +281,10 @@ fn join_ids(ids: &[u32]) -> String {
     ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
 }
 
-/// One line per GPU.
-fn describe(caller: &Caller, state: &State) -> Vec<String> {
-    state
-        .iter()
-        .map(|(idx, gpu)| match gpu {
-            GpuState::Leased(Some(lease)) => {
-                let host = if lease.host == caller.host {
-                    String::new()
-                } else {
-                    format!(" on {}", lease.host)
-                };
-                let purpose = [&lease.note, &lease.cmd]
-                    .into_iter()
-                    .flatten()
-                    .find(|s| !s.is_empty())
-                    .map_or("?", String::as_str);
-                let minutes = (now() - lease.acquired_at) / 60.0;
-                format!(
-                    "GPU {idx}: leased by {}{host}, {purpose} ({minutes:.0} min ago)",
-                    lease.user
-                )
-            }
-            GpuState::Leased(None) => format!("GPU {idx}: leased, details unavailable"),
-            GpuState::Busy(pids) => {
-                let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
-                format!("GPU {idx}: in use by another job (PID {})", pids.join(", "))
-            }
-            GpuState::Reserved => format!("GPU {idx}: reserved, never leased"),
-            GpuState::Free => format!("GPU {idx}: free"),
-        })
-        .collect()
+/// Whether to color what goes to `stream`: only on a terminal, and never when
+/// NO_COLOR is set.
+fn colors(stream: &impl IsTerminal) -> bool {
+    stream.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 fn current_state(dir: &LeaseDir, gpus: &[Gpu], reserved: &HashSet<u32>) -> State {
@@ -319,10 +292,10 @@ fn current_state(dir: &LeaseDir, gpus: &[Gpu], reserved: &HashSet<u32>) -> State
     dir.state(&lock, gpus, reserved).unwrap_or_else(|e| fail(e))
 }
 
-fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], reserved: &HashSet<u32>) {
-    for line in describe(caller, &current_state(dir, gpus, reserved)) {
-        eprintln!("{line}");
-    }
+/// Print the status table to stderr, where `acquire` and `run` report.
+fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], state: &State) {
+    let color = colors(&io::stderr());
+    eprint!("{}", status::table(caller, dir.path(), gpus, state, color));
 }
 
 /// Claim GPUs and start the process that holds them, or exit 1 having
@@ -341,9 +314,7 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
         let state = dir
             .state(&lock, gpus, &reserved)
             .unwrap_or_else(|e| fail(e));
-        for line in describe(caller, &state) {
-            eprintln!("{line}");
-        }
+        report(dir, caller, gpus, &state);
         let wanted = match count.want() {
             Want::Exactly(n) => n.to_string(),
             Want::UpTo(_) | Want::All => "any".to_string(),
@@ -397,20 +368,14 @@ fn status(dir: &LeaseDir, caller: &Caller, json: bool) {
     let gpus = gpus();
     let state = current_state(dir, &gpus, &reserved());
     if json {
-        let report = status::json(caller, dir.path(), &gpus, &state);
-        println!("{report:#}");
-        return;
-    }
-    for line in describe(caller, &state) {
-        println!("{line}");
-    }
-    let free = lease::free(&state);
-    let listed = if free.is_empty() {
-        "none".to_string()
+        println!("{:#}", status::json(caller, dir.path(), &gpus, &state));
     } else {
-        join_ids(&free)
-    };
-    println!("\n{} free: {listed}", free.len());
+        let color = colors(&io::stdout());
+        print!(
+            "{}",
+            status::table(caller, dir.path(), &gpus, &state, color)
+        );
+    }
 }
 
 fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Option<u32>) {
@@ -425,7 +390,12 @@ fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Opti
     };
     let gpus = gpus();
     let chosen = take(dir, caller, &gpus, count, terms);
-    report(dir, caller, &gpus, &count.reserved());
+    report(
+        dir,
+        caller,
+        &gpus,
+        &current_state(dir, &gpus, &count.reserved()),
+    );
     println!("{}", join_ids(&chosen));
 }
 
@@ -613,7 +583,12 @@ fn run(dir: &LeaseDir, caller: &Caller, count: &Count, cmd: &[String]) {
     };
     let gpus = gpus();
     let chosen = take(dir, caller, &gpus, count, terms);
-    report(dir, caller, &gpus, &count.reserved());
+    report(
+        dir,
+        caller,
+        &gpus,
+        &current_state(dir, &gpus, &count.reserved()),
+    );
     let ids = join_ids(&chosen);
     eprintln!("gpu-lease: holding {ids} for `{note}` (PID {})", me.pid);
 
