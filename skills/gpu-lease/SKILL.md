@@ -62,6 +62,8 @@ gpu-lease release "$GPUS"            # when the work is done
 
 An `acquire` lease expires after 12 hours unless `--hours` changes it. `--pid PID` ties the lease to a running process instead. `release --all` frees all your leases except those tied to jobs that still run outside your own process tree. Only the owner of a lease, or root, can release it.
 
+`release` exits 1 when a GPU you named stays held, as by another user's lease or a holder that cannot be stopped. A GPU without a lease counts as released. `renew` exits 1 when a lease you named was not extended, so a script can stop before its GPUs expire under it. With `--all`, both skip leases tied to running jobs and still exit 0.
+
 ## Check What Is Free
 
 ```sh

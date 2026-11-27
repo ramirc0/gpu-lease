@@ -270,6 +270,7 @@ fn release_all_spares_jobs_outside_the_callers_tree() {
     job.wait().unwrap();
 
     let text = stderr(&all);
+    assert!(all.status.success(), "--all spares running jobs on purpose");
     assert!(
         text.contains(&format!("GPU 1: held by running PID {}", job.id())),
         "{text}"
@@ -337,13 +338,82 @@ fn renew_moves_the_expiry_of_an_acquired_lease() {
 fn renew_leaves_a_lease_that_ends_with_its_process() {
     let machine = Machine::new(2);
 
-    let out = machine.run(&["run", "--", BIN, "renew", "--all"]);
+    let all = machine.run(&["run", "--", BIN, "renew", "--all"]);
+    assert!(eventually(|| machine.state(1) == "free"));
+    let named = machine.run(&["run", "--", BIN, "renew", "1"]);
 
     assert!(
-        stderr(&out).contains("GPU 1: ends with its process, so it has no expiry to renew"),
+        stderr(&all).contains("GPU 1: ends with its process, so it has no expiry to renew"),
         "{}",
-        stderr(&out)
+        stderr(&all)
     );
+    assert!(all.status.success(), "--all skips such leases on purpose");
+    assert!(
+        stderr(&named).contains("GPU 1: ends with its process"),
+        "{}",
+        stderr(&named)
+    );
+    assert_eq!(
+        named.status.code(),
+        Some(1),
+        "the named lease is not extended"
+    );
+}
+
+#[test]
+fn release_fails_only_when_a_gpu_stays_held_or_does_not_exist() {
+    let machine = Machine::new(3);
+    machine.run(&["acquire", "--hours", "0.01"]);
+
+    let free = machine.run(&["release", "2"]);
+    let none = machine.run(&["release", "--all"]);
+    let again = machine.run(&["release", "--all"]);
+    let missing = machine.run(&["release", "9"]);
+
+    assert!(free.status.success(), "a GPU without a lease is free");
+    assert!(
+        stderr(&none).contains("GPU 1: released"),
+        "{}",
+        stderr(&none)
+    );
+    assert!(none.status.success());
+    assert!(again.status.success(), "nothing to release is no failure");
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("GPU 9: no such GPU"));
+}
+
+#[test]
+fn renew_fails_when_a_named_gpu_has_no_lease_to_extend() {
+    let machine = Machine::new(3);
+    machine.run(&["acquire", "--hours", "0.01"]);
+
+    let mixed = machine.run(&["renew", "1,2"]);
+    let expires = machine.record(1)["expires_at"].as_f64().unwrap();
+    let all = machine.run(&["renew", "--all"]);
+    machine.run(&["release", "--all"]);
+    let none = machine.run(&["renew", "--all"]);
+
+    assert_eq!(mixed.status.code(), Some(1));
+    assert!(
+        stderr(&mixed).contains("GPU 1: renewed"),
+        "{}",
+        stderr(&mixed)
+    );
+    assert!(
+        stderr(&mixed).contains("GPU 2: no lease"),
+        "{}",
+        stderr(&mixed)
+    );
+    assert!(expires > now() + 11.0 * 3600.0, "GPU 1 was still renewed");
+    assert!(all.status.success());
+    assert!(none.status.success(), "nothing to renew is no failure");
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
 }
 
 #[test]
@@ -431,9 +501,12 @@ fn another_users_lease_is_shown_and_not_released() {
 
     let gpu = machine.gpu(1);
     let release = machine.run(&["release", "1"]);
+    let renew = machine.run(&["renew", "1"]);
 
     assert_eq!(gpu["lease"]["user"], "someone");
     assert!(stderr(&release).contains("GPU 1: held by someone, not released"));
+    assert_eq!(release.status.code(), Some(1), "the GPU stays held");
+    assert_eq!(renew.status.code(), Some(1), "the lease is not extended");
     drop(held);
 }
 

@@ -56,6 +56,7 @@ gpu-lease reserve 0 --note "maintenance"        # keep GPUs from everyone
 
 * `run` sets `CUDA_VISIBLE_DEVICES` to the leased GPUs, so torch sees them as `cuda:0..N-1`. With `{gpus}` in the command, it passes the physical indices and leaves `CUDA_VISIBLE_DEVICES` alone. Do not mix the two forms.
 * An `acquire` lease expires after 12 hours. `--hours H` changes that, and `--pid PID` ties the lease to a process instead. `gpu-lease renew 1,2 --hours H` moves the expiry of a lease you hold.
+* `release` exits 1 when a GPU you named stays held, as by another user's lease. `renew` exits 1 when a lease you named was not extended. A GPU without a lease counts as released.
 * `--up-to N` claims as many free GPUs as it can, at most N. `--all` claims every free GPU.
 * `--gpu 5,3` claims exactly those GPUs, in that order. `--prefer 6,7` tries those first, then any free GPU.
 * `--wait SECONDS` keeps trying until GPUs free up, and `--wait inf` waits for good. The default, 0, fails at once.

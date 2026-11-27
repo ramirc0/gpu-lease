@@ -111,6 +111,10 @@ enum Action {
     /// Naming a GPU frees it whatever process holds it. --all frees every
     /// lease of yours on this machine, except one tied to a running process
     /// outside the caller's own process tree.
+    ///
+    /// The exit status is 1 when a GPU stays held that should not: another
+    /// user's lease, one that cannot be stopped, or an index this machine
+    /// lacks. A GPU without a lease is free, so it counts as released.
     Release {
         /// Indices, e.g. `1 2` or `1,2`.
         #[arg(value_delimiter = ',', required_unless_present = "all")]
@@ -124,6 +128,9 @@ enum Action {
     /// Extend leases you took with `acquire`.
     ///
     /// A lease tied to a process ends with it, so it has no expiry to extend.
+    ///
+    /// The exit status is 1 when a named GPU's lease was not extended, for
+    /// any reason. --all skips leases tied to a process and still exits 0.
     Renew {
         /// Indices, e.g. `1 2` or `1,2`.
         #[arg(value_delimiter = ',', required_unless_present = "all")]
@@ -300,6 +307,28 @@ enum Outcome {
     RunningJob { pid: u32, note: Option<String> },
     NoExpiry,
     Stuck(String),
+}
+
+impl Outcome {
+    /// Whether `release` failed: the GPU stays held against the caller's
+    /// wish, or the machine has no such GPU. A GPU without a lease is free,
+    /// and `--all` spares running jobs on purpose.
+    fn fails_release(&self) -> bool {
+        matches!(
+            self,
+            Outcome::NoSuchGpu | Outcome::OtherUser(_) | Outcome::OtherHost(_) | Outcome::Stuck(_)
+        )
+    }
+
+    /// Whether `renew` failed: a lease the caller counts on was not extended.
+    /// With `all`, leases that end with their process are skipped on purpose.
+    fn fails_renew(&self, all: bool) -> bool {
+        match self {
+            Outcome::Done => false,
+            Outcome::NoExpiry => !all,
+            _ => true,
+        }
+    }
 }
 
 /// A number of hours above 0 whose seconds fit a timestamp.
@@ -844,11 +873,16 @@ fn release(dir: &LeaseDir, caller: &Caller, named: Vec<u32>, all: bool) {
     if targets.is_empty() {
         eprintln!("gpu-lease: no leases of yours to release.");
     }
+    let mut failed = false;
     for (idx, gpu) in targets {
         let outcome = gpu.map_or(Outcome::NoSuchGpu, |gpu| {
             release_one(dir, &lock, caller, gpu, all, &lineage)
         });
+        failed |= outcome.fails_release();
         print_outcome(idx, outcome, "released");
+    }
+    if failed {
+        exit(1);
     }
 }
 
@@ -859,11 +893,16 @@ fn renew(dir: &LeaseDir, caller: &Caller, named: Vec<u32>, all: bool, hours: f64
     if targets.is_empty() {
         eprintln!("gpu-lease: no leases of yours to renew.");
     }
+    let mut failed = false;
     for (idx, gpu) in targets {
         let outcome = gpu.map_or(Outcome::NoSuchGpu, |gpu| {
             renew_one(dir, &lock, caller, gpu, hours)
         });
+        failed |= outcome.fails_renew(all);
         print_outcome(idx, outcome, "renewed");
+    }
+    if failed {
+        exit(1);
     }
 }
 

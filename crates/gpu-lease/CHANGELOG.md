@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 
 - `policy.json` names GPUs by UUID, so a claim or reservation stays with its card when the driver renumbers the GPUs. Commands still take indices.
+- `release` exits 1 when a GPU stays held that should not: another user's lease, a holder that cannot be stopped, or an index the machine lacks. `renew` exits 1 when a named lease was not extended. Before, both exited 0 whatever happened.
 - A GPU with MIG enabled, or one the driver reports an error for, shows as `unusable` and is never leased, while the other GPUs keep working. Before, either stopped every command.
 - The audit log is one JSON object per line, with local time, host, user, GPU and event, in a file per month such as `audit-2026-11.log`. `audit.log` and its text lines are no longer written.
 - Leases list the reservations and claims they overrode under `overrides`, in place of `overrode`. This changes `status --json`.
