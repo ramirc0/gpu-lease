@@ -1,24 +1,26 @@
 //! Claim GPUs atomically so concurrent jobs do not collide. See `gpu-lease --help`.
 
+mod gpu;
+mod holder;
 mod lease;
+mod process;
 
 use std::collections::HashSet;
 use std::fmt::Display;
-use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
-use std::process::{self, Command};
+use std::path::{Path, PathBuf};
+use std::process::{Command, exit};
+use std::time::Duration;
 
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
-use nix::unistd::{Uid, User, gethostname};
-use nvml_wrapper::Nvml;
-use nvml_wrapper::error::NvmlError;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, Uid, User, gethostname};
 
-use lease::{ClaimError, GpuState, Gpus, Leases, Outcome, State, Terms, Want, Which, now};
-
-/// `NVML_DEVICE_MIG_ENABLE`, which `nvml-wrapper` does not re-export.
-const NVML_DEVICE_MIG_ENABLE: u32 = 1;
+use gpu::Gpu;
+use holder::HoldArgs;
+use lease::{DirLock, GpuState, Lease, LeaseDir, State, Want, now};
+use process::{Process, lineage};
 
 /// Claim GPUs atomically so concurrent jobs do not collide.
 ///
@@ -28,16 +30,20 @@ const NVML_DEVICE_MIG_ENABLE: u32 = 1;
 /// win a given GPU.
 ///
 /// A GPU is available when it is not reserved (GPU 0 by default, see
-/// GPU_LEASE_RESERVED), no live lease holds it, and the NVIDIA driver reports
-/// no compute process on it. The last test respects other users who do not
-/// run this tool. Free memory is never the test.
+/// GPU_LEASE_RESERVED), no lease holds it, and the NVIDIA driver reports no
+/// compute process on it. The last test catches jobs started without this
+/// tool. Free memory is never the test.
 ///
-/// Leases are files under `~/.gpu-leases/HOSTNAME`. GPU_LEASE_DIR overrides
-/// the exact directory. A lease is live while its PID is alive and its expiry
-/// has not passed. Every command removes dead and expired leases, so a crashed
-/// job does not wedge a GPU. Leases written by another host are never reaped
-/// or released here. Leases left in the old shared ~/.gpu-leases move into
-/// this machine's directory on the first command.
+/// Every user on a machine shares one lease directory: GPU_LEASE_DIR if set,
+/// else /var/lib/gpu-lease if it exists, else /scratch/gpu-lease, created on
+/// first use. An admin sets up the canonical one with `install -d -m 1777
+/// /var/lib/gpu-lease`, or with `-m 3770 -g GROUP` to admit one group.
+///
+/// A lease is an flock on the GPU's lock file in that directory. A small
+/// background process holds it until the job exits, the lease expires, or
+/// `release` stops it. The kernel drops the lock when that process exits, so
+/// a crash never wedges a GPU. Only the lease's owner, or root, can release
+/// it.
 ///
 /// `run` has two forms, and mixing them double-remaps the devices. With
 /// `{gpus}` in the command, it is replaced by the physical indices and
@@ -47,9 +53,8 @@ const NVML_DEVICE_MIG_ENABLE: u32 = 1;
 /// CUDA_DEVICE_ORDER=PCI_BUS_ID, so CUDA numbers GPUs as `nvidia-smi` does.
 /// GPUs with MIG enabled are refused, since leases cover whole GPUs.
 ///
-/// This coordinates one user's jobs. It is not a scheduler. Nothing stops a
-/// job that ignores the tool, and there is no queue. A caller that finds
-/// nothing free waits and retries.
+/// This is not a scheduler. Nothing stops a job that ignores the tool, and
+/// there is no queue. A caller that finds nothing free waits and retries.
 #[derive(Parser)]
 #[command(name = "gpu-lease", version)]
 struct Cli {
@@ -82,9 +87,9 @@ enum Action {
 
     /// Release leases you hold.
     ///
-    /// Naming a GPU frees it whatever holds it. --all frees every lease of
-    /// yours on this machine, except one tied to a running process outside
-    /// the caller's own process tree.
+    /// Naming a GPU frees it whatever process holds it. --all frees every
+    /// lease of yours on this machine, except one tied to a running process
+    /// outside the caller's own process tree.
     Release {
         /// Indices, e.g. `1 2` or `1,2`.
         #[arg(value_delimiter = ',', required_unless_present = "all")]
@@ -107,6 +112,10 @@ enum Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
+
+    /// Hold a lease's locks. Started by `acquire` and `run`.
+    #[command(name = "__hold", hide = true)]
+    Hold(HoldArgs),
 }
 
 #[derive(Args)]
@@ -154,9 +163,36 @@ impl Count {
     }
 }
 
+/// The user running this command, and the machine it runs on.
+struct Caller {
+    uid: u32,
+    user: String,
+    host: String,
+}
+
+/// What a new lease is tied to, and why it was taken.
+struct Terms {
+    job: Option<Process>,
+    expires_at: Option<f64>,
+    note: Option<String>,
+    cmd: Option<String>,
+}
+
+/// What a release did to one GPU's lease.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Released,
+    NoLease,
+    NoSuchGpu,
+    OtherUser(String),
+    OtherHost(String),
+    RunningJob { pid: u32, note: Option<String> },
+    Stuck(String),
+}
+
 fn fail(msg: impl Display) -> ! {
     eprintln!("gpu-lease: {msg}");
-    process::exit(1)
+    exit(1)
 }
 
 /// GPUs that are never leased without --allow-reserved.
@@ -173,70 +209,49 @@ fn reserved() -> HashSet<u32> {
         .collect()
 }
 
-/// The user name, looked up the way Python's `getpass.getuser` does.
-fn user() -> String {
-    ["LOGNAME", "USER", "LNAME", "USERNAME"]
-        .iter()
-        .filter_map(|var| std::env::var(var).ok())
-        .find(|name| !name.is_empty())
-        .or_else(|| {
-            User::from_uid(Uid::current())
-                .ok()
-                .flatten()
-                .map(|u| u.name)
-        })
-        .unwrap_or_else(|| fail("cannot find user name"))
-}
-
-fn leases() -> Leases {
+fn caller() -> Caller {
+    let uid = Uid::current();
+    let user = User::from_uid(uid)
+        .ok()
+        .flatten()
+        .map_or_else(|| uid.to_string(), |user| user.name);
     let host = gethostname()
         .unwrap_or_else(|e| fail(format!("cannot read hostname: {e}")))
         .to_string_lossy()
         .into_owned();
-    let home = std::env::home_dir().unwrap_or_else(|| fail("cannot find home directory"));
-    let shared = home.join(".gpu-leases");
-
-    let (dir, old_dir) = match std::env::var("GPU_LEASE_DIR") {
-        Ok(dir) => match dir.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-                (home.join(rest.trim_start_matches('/')), None)
-            }
-            _ => (PathBuf::from(dir), None),
-        },
-        Err(_) => (shared.join(&host), Some(shared)),
-    };
-    Leases {
-        dir,
-        old_dir,
+    Caller {
+        uid: uid.as_raw(),
+        user,
         host,
-        user: user(),
     }
 }
 
-/// Ask the NVIDIA driver for every GPU and the compute processes on it.
-fn gpus() -> Gpus {
-    let nvml = Nvml::init().unwrap_or_else(|e| fail(format!("cannot load NVML: {e}")));
-    let count = nvml
-        .device_count()
-        .unwrap_or_else(|e| fail(format!("NVML: {e}")));
-    (0..count)
-        .map(|idx| {
-            let device = nvml
-                .device_by_index(idx)
-                .unwrap_or_else(|e| fail(format!("NVML, GPU {idx}: {e}")));
-            match device.mig_mode() {
-                Ok(mode) if mode.current == NVML_DEVICE_MIG_ENABLE => fail(format!(
-                    "MIG is enabled on GPU {idx}; gpu-lease leases whole GPUs only"
-                )),
-                Ok(_) | Err(NvmlError::NotSupported) => {}
-                Err(e) => fail(format!("NVML, GPU {idx}: {e}")),
+/// The lease directory that every user on this machine shares.
+fn lease_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("GPU_LEASE_DIR") {
+        let home = || std::env::home_dir().unwrap_or_else(|| fail("cannot find home directory"));
+        return match dir.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                home().join(rest.trim_start_matches('/'))
             }
-            let pids = device
-                .running_compute_processes()
-                .unwrap_or_else(|e| fail(format!("NVML, GPU {idx}: {e}")));
-            (idx, pids.into_iter().map(|p| p.pid).collect())
-        })
-        .collect()
+            _ => PathBuf::from(dir),
+        };
+    }
+    let canonical = Path::new("/var/lib/gpu-lease");
+    if canonical.is_dir() {
+        return canonical.to_path_buf();
+    }
+    if Path::new("/scratch").is_dir() {
+        return PathBuf::from("/scratch/gpu-lease");
+    }
+    fail(
+        "no lease directory: ask an admin to create /var/lib/gpu-lease (see --help), \
+         or set GPU_LEASE_DIR",
+    )
+}
+
+fn gpus() -> Vec<Gpu> {
+    gpu::gpus().unwrap_or_else(|e| fail(e))
 }
 
 fn join_ids(ids: &[u32]) -> String {
@@ -244,14 +259,15 @@ fn join_ids(ids: &[u32]) -> String {
 }
 
 /// One line per GPU.
-fn describe(leases: &Leases, state: &State) -> Vec<String> {
+fn describe(caller: &Caller, state: &State) -> Vec<String> {
     state
         .iter()
         .map(|(idx, gpu)| match gpu {
-            GpuState::Leased(lease) => {
-                let host = match &lease.host {
-                    Some(host) if leases.is_foreign(lease) => format!(" on {host}"),
-                    _ => String::new(),
+            GpuState::Leased(Some(lease)) => {
+                let host = if lease.host == caller.host {
+                    String::new()
+                } else {
+                    format!(" on {}", lease.host)
                 };
                 let purpose = [&lease.note, &lease.cmd]
                     .into_iter()
@@ -264,6 +280,7 @@ fn describe(leases: &Leases, state: &State) -> Vec<String> {
                     lease.user
                 )
             }
+            GpuState::Leased(None) => format!("GPU {idx}: leased, details unavailable"),
             GpuState::Busy(pids) => {
                 let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
                 format!("GPU {idx}: in use by another job (PID {})", pids.join(", "))
@@ -274,40 +291,68 @@ fn describe(leases: &Leases, state: &State) -> Vec<String> {
         .collect()
 }
 
-fn report(leases: &Leases, gpus: &Gpus, reserved: &HashSet<u32>) {
-    let state = leases.state(gpus, reserved).unwrap_or_else(|e| fail(e));
-    for line in describe(leases, &state) {
+fn current_state(dir: &LeaseDir, gpus: &[Gpu], reserved: &HashSet<u32>) -> State {
+    let lock = dir.lock().unwrap_or_else(|e| fail(e));
+    dir.state(&lock, gpus, reserved).unwrap_or_else(|e| fail(e))
+}
+
+fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], reserved: &HashSet<u32>) {
+    for line in describe(caller, &current_state(dir, gpus, reserved)) {
         eprintln!("{line}");
     }
 }
 
-/// Claim GPUs, or exit 1 having claimed none.
-fn claim(leases: &Leases, gpus: &Gpus, count: &Count, terms: &Terms) -> Vec<u32> {
+/// Claim GPUs and start the process that holds them, or exit 1 having
+/// claimed none.
+fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Terms) -> Vec<u32> {
     let reserved = count.reserved();
-    match leases.claim(gpus, &reserved, count.want(), terms) {
-        Ok(chosen) => {
-            report(leases, gpus, &reserved);
-            chosen
+    let candidates: Vec<&Gpu> = gpus
+        .iter()
+        .filter(|gpu| !reserved.contains(&gpu.index) && gpu.processes.is_empty())
+        .collect();
+    let lock = dir.lock().unwrap_or_else(|e| fail(e));
+    let claim = dir
+        .claim(&lock, &candidates, count.want())
+        .unwrap_or_else(|e| fail(e));
+    let Some(claim) = claim else {
+        let state = dir
+            .state(&lock, gpus, &reserved)
+            .unwrap_or_else(|e| fail(e));
+        for line in describe(caller, &state) {
+            eprintln!("{line}");
         }
-        Err(ClaimError::Shortfall { wanted, state }) => {
-            for line in describe(leases, &state) {
-                eprintln!("{line}");
-            }
-            let wanted = wanted.map_or("any".to_string(), |n| n.to_string());
-            let free = lease::free(&state).len();
-            fail(format!(
-                "wanted {wanted} GPU(s), {free} free. Nothing claimed; wait and retry."
-            ))
-        }
-        Err(ClaimError::Io(e)) => fail(e),
-    }
+        let wanted = match count.want() {
+            Want::Exactly(n) => n.to_string(),
+            Want::UpTo(_) | Want::All => "any".to_string(),
+        };
+        let free = lease::free(&state).len();
+        fail(format!(
+            "wanted {wanted} GPU(s), {free} free. Nothing claimed; wait and retry."
+        ))
+    };
+
+    let mut lease = Lease {
+        user: caller.user.clone(),
+        uid: caller.uid,
+        host: caller.host.clone(),
+        holder: None,
+        job: terms.job,
+        note: terms.note,
+        cmd: terms.cmd,
+        acquired_at: now(),
+        expires_at: terms.expires_at,
+    };
+    claim.record(&lease).unwrap_or_else(|e| fail(e));
+    let holder = holder::spawn(&claim, lease.job, lease.expires_at)
+        .unwrap_or_else(|e| fail(format!("cannot start the lease holder: {e}")));
+    lease.holder = Some(holder);
+    claim.record(&lease).unwrap_or_else(|e| fail(e));
+    claim.gpus().to_vec()
 }
 
-fn status(leases: &Leases) {
-    let state = leases
-        .state(&gpus(), &reserved())
-        .unwrap_or_else(|e| fail(e));
-    for line in describe(leases, &state) {
+fn status(dir: &LeaseDir, caller: &Caller) {
+    let state = current_state(dir, &gpus(), &reserved());
+    for line in describe(caller, &state) {
         println!("{line}");
     }
     let free = lease::free(&state);
@@ -319,52 +364,107 @@ fn status(leases: &Leases) {
     println!("\n{} free: {listed}", free.len());
 }
 
-fn acquire(leases: &Leases, count: &Count, hours: f64, pid: Option<u32>) {
+fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Option<u32>) {
+    let job = pid.map(|pid| {
+        Process::of(pid).unwrap_or_else(|| fail(format!("no running process has PID {pid}")))
+    });
     let terms = Terms {
-        pid,
-        expires_at: pid.is_none().then(|| now() + hours * 3600.0),
+        job,
+        expires_at: job.is_none().then(|| now() + hours * 3600.0),
         note: count.note.clone(),
         cmd: None,
     };
-    let chosen = claim(leases, &gpus(), count, &terms);
+    let gpus = gpus();
+    let chosen = take(dir, caller, &gpus, count, terms);
+    report(dir, caller, &gpus, &count.reserved());
     println!("{}", join_ids(&chosen));
 }
 
-/// This process and its ancestors, so `release --all` from inside a job still
-/// frees the lease that `run` or `acquire --pid` tied to that job.
-fn lineage() -> HashSet<u32> {
-    let mut pids = HashSet::new();
-    let mut pid = process::id();
-    while pid > 1 && pids.insert(pid) {
-        let parent = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(')')?
-                    .1
-                    .split_whitespace()
-                    .nth(1)?
-                    .parse()
-                    .ok()
-            });
-        match parent {
-            Some(parent) => pid = parent,
-            None => break,
-        }
+/// Why `caller` may not release `lease`, if they may not.
+fn refusal(lease: &Lease, caller: &Caller, all: bool, lineage: &HashSet<u32>) -> Option<Outcome> {
+    if lease.uid != caller.uid && caller.uid != 0 {
+        return Some(Outcome::OtherUser(lease.user.clone()));
     }
-    pids
+    if lease.host != caller.host {
+        return Some(Outcome::OtherHost(lease.host.clone()));
+    }
+    match lease.job {
+        Some(job) if all && !lineage.contains(&job.pid) && job.is_alive() => {
+            Some(Outcome::RunningJob {
+                pid: job.pid,
+                note: lease.note.clone(),
+            })
+        }
+        _ => None,
+    }
 }
 
-fn release(leases: &Leases, which: Which) {
-    let outcomes = leases
-        .release(which, &lineage())
-        .unwrap_or_else(|e| fail(e));
-    if outcomes.is_empty() {
+/// Stop the holder of `gpu`'s lease and wait for its lock to go.
+fn release_one(
+    dir: &LeaseDir,
+    lock: &DirLock,
+    caller: &Caller,
+    gpu: &Gpu,
+    all: bool,
+    lineage: &HashSet<u32>,
+) -> Outcome {
+    if !dir.is_leased(lock, gpu).unwrap_or_else(|e| fail(e)) {
+        return Outcome::NoLease;
+    }
+    let Some(lease) = dir.lease(gpu) else {
+        return Outcome::Stuck("its record cannot be read".into());
+    };
+    if let Some(refused) = refusal(&lease, caller, all, lineage) {
+        return refused;
+    }
+    let Some(holder) = lease.holder.filter(Process::is_alive) else {
+        return Outcome::Stuck("its holder is not running".into());
+    };
+    let pid = Pid::from_raw(holder.pid.try_into().unwrap_or(i32::MAX));
+    if let Err(e) = kill(pid, Signal::SIGTERM) {
+        return Outcome::Stuck(format!("cannot stop its holder, PID {}: {e}", holder.pid));
+    }
+    match dir.wait_free(lock, gpu, Duration::from_secs(5)) {
+        Ok(true) => Outcome::Released,
+        Ok(false) => Outcome::Stuck(format!("its holder, PID {}, kept the lock", holder.pid)),
+        Err(e) => fail(e),
+    }
+}
+
+fn release(dir: &LeaseDir, caller: &Caller, mut named: Vec<u32>, all: bool) {
+    let gpus = gpus();
+    let lineage = lineage();
+    let lock = dir.lock().unwrap_or_else(|e| fail(e));
+    let mine = |gpu: &&Gpu| {
+        dir.is_leased(&lock, gpu).unwrap_or_else(|e| fail(e))
+            && dir
+                .lease(gpu)
+                .is_some_and(|lease| lease.uid == caller.uid && lease.host == caller.host)
+    };
+    let targets: Vec<(u32, Option<&Gpu>)> = if all {
+        gpus.iter()
+            .filter(mine)
+            .map(|gpu| (gpu.index, Some(gpu)))
+            .collect()
+    } else {
+        named.sort_unstable();
+        named
+            .iter()
+            .map(|&idx| (idx, gpus.iter().find(|gpu| gpu.index == idx)))
+            .collect()
+    };
+    if targets.is_empty() {
         eprintln!("gpu-lease: no leases of yours to release.");
     }
-    for (idx, outcome) in outcomes {
+    for (idx, gpu) in targets {
+        let outcome = match gpu {
+            Some(gpu) => release_one(dir, &lock, caller, gpu, all, &lineage),
+            None => Outcome::NoSuchGpu,
+        };
         match outcome {
             Outcome::Released => eprintln!("GPU {idx}: released"),
             Outcome::NoLease => eprintln!("GPU {idx}: no lease"),
+            Outcome::NoSuchGpu => eprintln!("GPU {idx}: no such GPU"),
             Outcome::OtherUser(user) => eprintln!("GPU {idx}: held by {user}, not released"),
             Outcome::OtherHost(host) => eprintln!("GPU {idx}: held on {host}, not released"),
             Outcome::RunningJob { pid, note } => eprintln!(
@@ -372,6 +472,7 @@ fn release(leases: &Leases, which: Which) {
                  release {idx} by index to take it anyway",
                 note.unwrap_or_default()
             ),
+            Outcome::Stuck(why) => eprintln!("GPU {idx}: not released; {why}"),
         }
     }
 }
@@ -391,38 +492,43 @@ fn job(cmd: &[String], ids: &str) -> Command {
     job
 }
 
-fn run(leases: &Leases, count: &Count, cmd: &[String]) {
+fn run(dir: &LeaseDir, caller: &Caller, count: &Count, cmd: &[String]) {
     let joined = cmd.join(" ");
     let note = count
         .note
         .clone()
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| joined.clone());
-    let pid = process::id();
+    let me = Process::current();
     let terms = Terms {
-        pid: Some(pid),
+        job: Some(me),
         expires_at: None,
         note: Some(note.clone()),
         cmd: Some(joined),
     };
-    let chosen = claim(leases, &gpus(), count, &terms);
+    let gpus = gpus();
+    let chosen = take(dir, caller, &gpus, count, terms);
+    report(dir, caller, &gpus, &count.reserved());
     let ids = join_ids(&chosen);
-    eprintln!("gpu-lease: holding {ids} for `{note}` (PID {pid})");
+    eprintln!("gpu-lease: holding {ids} for `{note}` (PID {})", me.pid);
 
     let e = job(cmd, &ids).exec();
-    leases.remove(&chosen).unwrap_or_else(|e| fail(e));
     fail(format!("cannot run {}: {e}", cmd[0]));
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let leases = leases();
-    match cli.action {
-        Action::Status => status(&leases),
-        Action::Acquire { count, hours, pid } => acquire(&leases, &count, hours, pid),
-        Action::Release { all: true, .. } => release(&leases, Which::All),
-        Action::Release { gpus, .. } => release(&leases, Which::Gpus(gpus)),
-        Action::Run { count, cmd } => run(&leases, &count, &cmd),
+    let action = match Cli::parse().action {
+        Action::Hold(args) => holder::hold(&args),
+        action => action,
+    };
+    let dir = LeaseDir::open(lease_dir()).unwrap_or_else(|e| fail(e));
+    let caller = caller();
+    match action {
+        Action::Status => status(&dir, &caller),
+        Action::Acquire { count, hours, pid } => acquire(&dir, &caller, &count, hours, pid),
+        Action::Release { gpus, all } => release(&dir, &caller, gpus, all),
+        Action::Run { count, cmd } => run(&dir, &caller, &count, &cmd),
+        Action::Hold(_) => unreachable!("handled above"),
     }
 }
 
@@ -493,6 +599,15 @@ mod tests {
         assert!(parse(&["release", "--all"]).is_ok());
     }
 
+    #[test]
+    fn the_holder_command_is_hidden_from_help() {
+        let mut help = Vec::new();
+        <Cli as clap::CommandFactory>::command()
+            .write_long_help(&mut help)
+            .unwrap();
+        assert!(!String::from_utf8(help).unwrap().contains("__hold"));
+    }
+
     fn env_of(job: &Command, key: &str) -> Option<String> {
         job.get_envs()
             .find(|(k, _)| *k == key)
@@ -524,10 +639,69 @@ mod tests {
         assert_eq!(env_of(&job, "GPU_LEASE_IDS").as_deref(), Some("2,3"));
     }
 
+    fn me() -> Caller {
+        Caller {
+            uid: 1000,
+            user: "me".into(),
+            host: "here".into(),
+        }
+    }
+
+    fn lease_of(uid: u32, host: &str, job: Option<Process>) -> Lease {
+        Lease {
+            user: format!("user{uid}"),
+            uid,
+            host: host.into(),
+            holder: None,
+            job,
+            note: Some("planted".into()),
+            cmd: None,
+            acquired_at: now(),
+            expires_at: None,
+        }
+    }
+
     #[test]
-    fn lineage_holds_this_process_and_its_parent() {
-        let pids = lineage();
-        assert!(pids.contains(&process::id()));
-        assert!(pids.contains(&std::os::unix::process::parent_id()));
+    fn only_the_owner_or_root_may_release_a_lease() {
+        let theirs = lease_of(2000, "here", None);
+        assert_eq!(
+            refusal(&theirs, &me(), false, &HashSet::new()),
+            Some(Outcome::OtherUser("user2000".into()))
+        );
+        let root = Caller { uid: 0, ..me() };
+        assert_eq!(refusal(&theirs, &root, false, &HashSet::new()), None);
+        assert_eq!(
+            refusal(&lease_of(1000, "here", None), &me(), false, &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_lease_from_another_machine_is_not_released_here() {
+        let elsewhere = lease_of(1000, "there", None);
+        assert_eq!(
+            refusal(&elsewhere, &me(), false, &HashSet::new()),
+            Some(Outcome::OtherHost("there".into()))
+        );
+    }
+
+    #[test]
+    fn release_all_spares_a_running_job_outside_the_callers_tree() {
+        let job = Process::current();
+        let lease = lease_of(1000, "here", Some(job));
+        let running = Some(Outcome::RunningJob {
+            pid: job.pid,
+            note: Some("planted".into()),
+        });
+        assert_eq!(refusal(&lease, &me(), true, &HashSet::new()), running);
+        assert_eq!(
+            refusal(&lease, &me(), true, &HashSet::from([job.pid])),
+            None
+        );
+        assert_eq!(
+            refusal(&lease, &me(), false, &HashSet::new()),
+            None,
+            "named"
+        );
     }
 }

@@ -1,393 +1,257 @@
-use std::process::Command;
+use std::os::unix::fs::MetadataExt;
 use std::thread;
 
-use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::*;
 
-fn leases(tmp: &TempDir) -> Leases {
-    Leases {
-        dir: tmp.path().join("leases"),
-        old_dir: None,
-        host: "here".into(),
+fn lease_dir(tmp: &TempDir) -> LeaseDir {
+    LeaseDir::open(tmp.path().join("leases")).unwrap()
+}
+
+fn gpus(n: u32) -> Vec<Gpu> {
+    (0..n)
+        .map(|index| Gpu {
+            index,
+            uuid: format!("GPU-{index}"),
+            processes: Vec::new(),
+        })
+        .collect()
+}
+
+fn all(gpus: &[Gpu]) -> Vec<&Gpu> {
+    gpus.iter().collect()
+}
+
+fn lease(note: &str) -> Lease {
+    Lease {
         user: "tester".into(),
-    }
-}
-
-fn idle(n: u32) -> Gpus {
-    (0..n).map(|idx| (idx, Vec::new())).collect()
-}
-
-fn gpu0() -> HashSet<u32> {
-    HashSet::from([0])
-}
-
-fn terms() -> Terms {
-    Terms {
-        pid: None,
-        expires_at: Some(now() + 3600.0),
-        note: Some("test".into()),
+        uid: 1000,
+        host: "here".into(),
+        holder: None,
+        job: None,
+        note: Some(note.into()),
         cmd: None,
+        acquired_at: now(),
+        expires_at: Some(now() + 60.0),
     }
 }
 
-fn plant(dir: &Path, idx: u32, lease: &Value) {
-    fs::create_dir_all(dir).unwrap();
-    fs::write(dir.join(format!("gpu{idx}.json")), lease.to_string()).unwrap();
-}
-
-fn held(user: &str, host: &str, pid: Option<u32>, expires_at: Option<f64>) -> Value {
-    json!({"user": user, "host": host, "pid": pid, "acquired_at": now(),
-        "expires_at": expires_at, "note": "planted", "cmd": null, "gpu": 1})
-}
-
-fn dead_pid() -> u32 {
-    let mut child = Command::new("true").spawn().unwrap();
-    child.wait().unwrap();
-    child.id()
+fn claimed(dir: &LeaseDir, candidates: &[&Gpu], want: Want) -> Option<Claim> {
+    dir.claim(&dir.lock().unwrap(), candidates, want).unwrap()
 }
 
 fn kinds(state: &State) -> Vec<&'static str> {
     state
         .values()
         .map(|gpu| match gpu {
-            GpuState::Reserved => "reserved",
             GpuState::Leased(_) => "leased",
+            GpuState::Reserved => "reserved",
             GpuState::Busy(_) => "busy",
             GpuState::Free => "free",
         })
         .collect()
 }
 
-#[test]
-fn state_marks_reserved_leased_busy_and_free() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    let mut gpus = idle(4);
-    gpus.insert(2, vec![999]);
-    plant(&leases.dir, 1, &held("tester", "here", None, None));
-
-    let state = leases.state(&gpus, &gpu0()).unwrap();
-
-    assert_eq!(kinds(&state), ["reserved", "leased", "busy", "free"]);
-    assert!(matches!(&state[&2], GpuState::Busy(pids) if *pids == [999]));
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().mode() & 0o7777
 }
 
 #[test]
-fn a_lease_outranks_a_busy_gpu_and_reserved_outranks_both() {
+fn a_new_lease_directory_is_world_writable_and_sticky() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    let gpus: Gpus = [(0, vec![5]), (1, vec![5])].into();
-    plant(&leases.dir, 0, &held("tester", "here", None, None));
-    plant(&leases.dir, 1, &held("tester", "here", None, None));
+    let dir = lease_dir(&tmp);
 
-    let state = leases.state(&gpus, &gpu0()).unwrap();
-
-    assert_eq!(kinds(&state), ["reserved", "leased"]);
+    assert_eq!(mode(&dir.path), 0o1777);
 }
 
 #[test]
-fn claim_writes_one_lease_per_gpu_in_the_python_layout() {
+fn shared_files_are_world_writable_whatever_the_umask() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
 
-    let chosen = leases
-        .claim(&idle(4), &gpu0(), Want::Exactly(2), &terms())
-        .unwrap();
+    let _claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
 
-    assert_eq!(chosen, [1, 2]);
-    let text = fs::read_to_string(leases.dir.join("gpu2.json")).unwrap();
-    let lease: Value = serde_json::from_str(&text).unwrap();
-    let mut keys: Vec<&str> = lease
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect();
-    keys.sort_unstable();
+    assert_eq!(mode(&dir.path.join(".lock")), 0o666);
+    assert_eq!(mode(&dir.path.join("GPU-0.lock")), 0o666);
+}
+
+#[test]
+fn a_claim_locks_the_first_unleased_candidates_in_order() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(4);
+    let order = [&gpus[2], &gpus[0], &gpus[3]];
+
+    let first = claimed(&dir, &order, Want::Exactly(2)).unwrap();
+    let second = claimed(&dir, &order, Want::Exactly(1)).unwrap();
+
+    assert_eq!(first.gpus(), [2, 0]);
+    assert_eq!(second.gpus(), [3]);
+}
+
+#[test]
+fn a_claim_is_all_or_nothing() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(3);
+    let _held = claimed(&dir, &[&gpus[0]], Want::Exactly(1)).unwrap();
+
+    assert!(claimed(&dir, &all(&gpus), Want::Exactly(3)).is_none());
+
+    let rest = claimed(&dir, &[&gpus[1], &gpus[2]], Want::Exactly(2)).unwrap();
     assert_eq!(
-        keys,
-        [
-            "acquired_at",
-            "cmd",
-            "expires_at",
-            "gpu",
-            "host",
-            "note",
-            "pid",
-            "user"
-        ]
+        rest.gpus(),
+        [1, 2],
+        "the failed claim let go of what it took"
     );
-    assert_eq!(lease["gpu"], 2);
-    assert_eq!(lease["host"], "here");
-    assert_eq!(lease["user"], "tester");
-    assert!(lease["pid"].is_null() && lease["cmd"].is_null());
-    assert!(leases.lease(3).unwrap().is_none());
 }
 
 #[test]
-fn claim_is_all_or_nothing() {
+fn up_to_and_all_take_what_is_unleased_and_refuse_when_nothing_is() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(4);
+    let _held = claimed(&dir, &[&gpus[1]], Want::Exactly(1)).unwrap();
 
-    let err = leases
-        .claim(&idle(3), &gpu0(), Want::Exactly(3), &terms())
-        .unwrap_err();
-
-    assert!(
-        matches!(err, ClaimError::Shortfall { wanted: Some(3), ref state } if free(state) == [1, 2])
-    );
-    assert!(lease_files(&leases.dir).unwrap().is_empty());
+    let some = claimed(&dir, &all(&gpus), Want::UpTo(2)).unwrap();
+    assert_eq!(some.gpus(), [0, 2]);
+    let rest = claimed(&dir, &all(&gpus), Want::All).unwrap();
+    assert_eq!(rest.gpus(), [3]);
+    assert!(claimed(&dir, &all(&gpus), Want::UpTo(1)).is_none());
+    assert!(claimed(&dir, &all(&gpus), Want::All).is_none());
 }
 
 #[test]
-fn up_to_takes_what_is_free_and_refuses_when_none_is() {
+fn dropping_a_claim_lets_go_of_its_gpus() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
 
-    let chosen = leases
-        .claim(&idle(3), &gpu0(), Want::UpTo(5), &terms())
-        .unwrap();
-    let err = leases
-        .claim(&idle(3), &gpu0(), Want::UpTo(1), &terms())
-        .unwrap_err();
+    drop(claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap());
 
-    assert_eq!(chosen, [1, 2]);
-    assert!(matches!(err, ClaimError::Shortfall { wanted: None, .. }));
-}
-
-#[test]
-fn all_takes_every_free_gpu_and_reserved_only_when_allowed() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-
-    let first = leases
-        .claim(&idle(3), &gpu0(), Want::All, &terms())
-        .unwrap();
-    let second = leases
-        .claim(&idle(3), &HashSet::new(), Want::All, &terms())
-        .unwrap();
-
-    assert_eq!(first, [1, 2]);
-    assert_eq!(second, [0]);
+    assert!(claimed(&dir, &all(&gpus), Want::Exactly(1)).is_some());
 }
 
 #[test]
 fn concurrent_claims_never_share_a_gpu() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    let gpus = idle(8);
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(8);
 
-    let mut claimed: Vec<u32> = thread::scope(|s| {
-        let callers: Vec<_> = (0..7)
-            .map(|_| {
-                let leases = leases.clone();
-                let gpus = &gpus;
-                s.spawn(move || {
-                    leases
-                        .claim(gpus, &gpu0(), Want::Exactly(1), &terms())
-                        .unwrap()
-                })
-            })
+    let claims: Vec<Claim> = thread::scope(|s| {
+        let callers: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap()))
             .collect();
-        callers
-            .into_iter()
-            .flat_map(|c| c.join().unwrap())
-            .collect()
+        callers.into_iter().map(|c| c.join().unwrap()).collect()
     });
-    claimed.sort_unstable();
+    let mut taken: Vec<u32> = claims.iter().flat_map(|c| c.gpus().to_vec()).collect();
+    taken.sort_unstable();
 
-    assert_eq!(claimed, [1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(taken, [0, 1, 2, 3, 4, 5, 6, 7]);
 }
 
 #[test]
-fn dead_expired_and_garbled_leases_are_reaped() {
+fn state_ranks_leases_over_reservations_over_processes() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    plant(
-        &leases.dir,
-        1,
-        &held("tester", "here", Some(dead_pid()), None),
-    );
-    plant(&leases.dir, 2, &held("tester", "here", None, Some(1.0)));
-    fs::write(leases.dir.join("gpu3.json"), "").unwrap();
+    let dir = lease_dir(&tmp);
+    let mut gpus = gpus(5);
+    gpus[2].processes = vec![999];
+    gpus[3].processes = vec![999];
+    let claim = claimed(&dir, &[&gpus[0], &gpus[3]], Want::Exactly(2)).unwrap();
+    claim.record(&lease("training")).unwrap();
 
-    let state = leases.state(&idle(4), &gpu0()).unwrap();
-
-    assert_eq!(free(&state), [1, 2, 3]);
-    assert!(lease_files(&leases.dir).unwrap().is_empty());
-}
-
-#[test]
-fn a_lease_with_a_live_pid_and_no_expiry_holds() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    plant(
-        &leases.dir,
-        1,
-        &held("tester", "here", Some(std::process::id()), None),
-    );
-
-    let state = leases.state(&idle(2), &gpu0()).unwrap();
-
-    assert_eq!(kinds(&state), ["reserved", "leased"]);
-}
-
-#[test]
-fn foreign_leases_are_neither_reaped_nor_released() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    plant(
-        &leases.dir,
-        1,
-        &held("tester", "elsewhere", Some(dead_pid()), Some(1.0)),
-    );
-
-    let state = leases.state(&idle(2), &gpu0()).unwrap();
-    let outcomes = leases
-        .release(Which::Gpus(vec![1]), &HashSet::new())
-        .unwrap();
-
-    assert_eq!(kinds(&state), ["reserved", "leased"]);
-    assert_eq!(outcomes, [(1, Outcome::OtherHost("elsewhere".into()))]);
-    assert!(leases.lease(1).unwrap().is_some());
-}
-
-#[test]
-fn release_all_spares_running_jobs_outside_the_callers_lineage() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    let mut job = Command::new("sleep").arg("30").spawn().unwrap();
-    plant(
-        &leases.dir,
-        1,
-        &held("tester", "here", Some(job.id()), None),
-    );
-    plant(
-        &leases.dir,
-        2,
-        &held("tester", "here", None, Some(now() + 60.0)),
-    );
-
-    let all = leases.release(Which::All, &HashSet::new()).unwrap();
-    let named = leases
-        .release(Which::Gpus(vec![1]), &HashSet::new())
-        .unwrap();
-    job.kill().unwrap();
-    job.wait().unwrap();
-
-    let note = Some("planted".to_string());
-    assert_eq!(
-        all,
-        [
-            (
-                1,
-                Outcome::RunningJob {
-                    pid: job.id(),
-                    note
-                }
-            ),
-            (2, Outcome::Released)
-        ]
-    );
-    assert_eq!(named, [(1, Outcome::Released)]);
-}
-
-#[test]
-fn release_all_frees_a_running_job_in_the_callers_lineage() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    let me = std::process::id();
-    plant(&leases.dir, 1, &held("tester", "here", Some(me), None));
-
-    let outcomes = leases.release(Which::All, &HashSet::from([me])).unwrap();
-
-    assert_eq!(outcomes, [(1, Outcome::Released)]);
-}
-
-#[test]
-fn release_refuses_other_users_and_reports_missing_leases() {
-    let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    plant(
-        &leases.dir,
-        1,
-        &held("someone", "here", None, Some(now() + 60.0)),
-    );
-
-    let outcomes = leases
-        .release(Which::Gpus(vec![2, 1]), &HashSet::new())
+    let state = dir
+        .state(&dir.lock().unwrap(), &gpus, &HashSet::from([0, 1]))
         .unwrap();
 
     assert_eq!(
-        outcomes,
-        [
-            (1, Outcome::OtherUser("someone".into())),
-            (2, Outcome::NoLease)
-        ]
+        kinds(&state),
+        ["leased", "reserved", "busy", "leased", "free"]
     );
-    assert!(leases.lease(1).unwrap().is_some());
-}
-
-#[test]
-fn migrate_moves_this_hosts_leases_out_of_the_old_shared_dir() {
-    let tmp = TempDir::new().unwrap();
-    let old_dir = tmp.path().join("shared");
-    let leases = Leases {
-        dir: old_dir.join("here"),
-        old_dir: Some(old_dir.clone()),
-        ..leases(&tmp)
+    let GpuState::Leased(Some(recorded)) = &state[&0] else {
+        panic!("{:?}", state[&0])
     };
-    let live = Some(now() + 60.0);
-    plant(&old_dir, 1, &held("tester", "here", None, live));
-    plant(&old_dir, 2, &held("tester", "elsewhere", None, live));
-
-    let state = leases.state(&idle(3), &gpu0()).unwrap();
-
-    assert_eq!(kinds(&state), ["reserved", "leased", "free"]);
-    assert!(!old_dir.join("gpu1.json").exists());
-    assert!(old_dir.join("gpu2.json").exists());
+    assert_eq!(recorded.note.as_deref(), Some("training"));
+    assert_eq!(state[&2], GpuState::Busy(vec![999]));
 }
 
 #[test]
-fn migrate_keeps_a_lease_already_in_the_new_dir() {
+fn a_lease_without_a_readable_record_is_still_a_lease() {
     let tmp = TempDir::new().unwrap();
-    let old_dir = tmp.path().join("shared");
-    let leases = Leases {
-        dir: old_dir.join("here"),
-        old_dir: Some(old_dir.clone()),
-        ..leases(&tmp)
-    };
-    let live = Some(now() + 60.0);
-    plant(&old_dir, 1, &held("tester", "here", None, live));
-    plant(&leases.dir, 1, &held("newer", "here", None, live));
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+    let _claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
 
-    leases.state(&idle(2), &gpu0()).unwrap();
+    let state = dir
+        .state(&dir.lock().unwrap(), &gpus, &HashSet::new())
+        .unwrap();
 
-    assert_eq!(leases.lease(1).unwrap().unwrap().user, "newer");
-    assert!(old_dir.join("gpu1.json").exists());
+    assert_eq!(state[&0], GpuState::Leased(None));
 }
 
 #[test]
-fn reads_a_lease_written_by_the_python_tool() {
+fn a_record_left_by_an_ended_lease_does_not_make_a_lease() {
     let tmp = TempDir::new().unwrap();
-    let leases = leases(&tmp);
-    let python = r#"{
- "user": "tester",
- "host": "here",
- "pid": null,
- "acquired_at": 1795740000.123456,
- "expires_at": 1795783200.123456,
- "note": "ledidi design",
- "cmd": null,
- "gpu": 1
-}"#;
-    fs::create_dir_all(&leases.dir).unwrap();
-    fs::write(leases.dir.join("gpu1.json"), python).unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+    let claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
+    claim.record(&lease("done")).unwrap();
+    drop(claim);
 
-    let lease = leases.lease(1).unwrap().unwrap();
+    let state = dir
+        .state(&dir.lock().unwrap(), &gpus, &HashSet::new())
+        .unwrap();
 
-    assert_eq!(lease.note.as_deref(), Some("ledidi design"));
-    assert_eq!(lease.expires_at, Some(1795783200.123456));
+    assert_eq!(state[&0], GpuState::Free);
+    assert_eq!(dir.lease(&gpus[0]).unwrap().note.as_deref(), Some("done"));
+}
+
+#[test]
+fn checking_a_gpu_does_not_hold_its_lock() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+
+    let lock = dir.lock().unwrap();
+    assert!(!dir.is_leased(&lock, &gpus[0]).unwrap());
+    let _ = dir.state(&lock, &gpus, &HashSet::new()).unwrap();
+    assert!(
+        dir.claim(&lock, &all(&gpus), Want::Exactly(1))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_shorter_record_replaces_a_longer_one_whole() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+    let claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
+
+    claim.record(&lease(&"long ".repeat(100))).unwrap();
+    claim.record(&lease("short")).unwrap();
+
+    assert_eq!(dir.lease(&gpus[0]).unwrap().note.as_deref(), Some("short"));
+}
+
+#[test]
+fn wait_free_reports_when_a_lock_goes() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+    let claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
+    let lock = dir.lock().unwrap();
+
+    assert!(
+        !dir.wait_free(&lock, &gpus[0], Duration::from_millis(100))
+            .unwrap()
+    );
+    drop(claim);
+    assert!(
+        dir.wait_free(&lock, &gpus[0], Duration::from_millis(100))
+            .unwrap()
+    );
 }

@@ -1,53 +1,52 @@
-//! Lease files and the lock that serializes every check-and-claim on them.
+//! The lease directory that every user on a machine shares.
+//!
+//! Each GPU has a lock file there, named by its UUID. A lease is an exclusive
+//! `flock` on that file, and the file records who holds it. The kernel drops
+//! the lock when its last holder exits, so a crash never leaves a stale lease.
+//! A lock on `.lock` serializes every check-and-claim.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nix::errno::Errno;
-use nix::sys::signal::kill;
-use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
-/// The compute PIDs on each GPU, by GPU index.
-pub type Gpus = BTreeMap<u32, Vec<u32>>;
+use crate::gpu::Gpu;
+use crate::process::Process;
 
-/// What each GPU is doing, by GPU index.
-pub type State = BTreeMap<u32, GpuState>;
-
-/// One lease file. The layout matches the Python `gpu-lease`, so both tools
-/// can share a lease directory.
-#[derive(Debug, Serialize, Deserialize)]
+/// Who holds a lease, for what, and until when. Every lock file of the lease
+/// holds a copy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lease {
     pub user: String,
-    pub host: Option<String>,
-    pub pid: Option<u32>,
+    pub uid: u32,
+    pub host: String,
+    /// The process that keeps the locks. It is `None` while the lease starts.
+    pub holder: Option<Process>,
+    /// The process whose exit ends the lease, if any.
+    pub job: Option<Process>,
+    pub note: Option<String>,
+    pub cmd: Option<String>,
     pub acquired_at: f64,
     pub expires_at: Option<f64>,
-    pub note: Option<String>,
-    pub cmd: Option<String>,
-    #[serde(default)]
-    pub gpu: u32,
 }
 
-/// What a new lease binds to, and why it was taken.
-pub struct Terms {
-    pub pid: Option<u32>,
-    pub expires_at: Option<f64>,
-    pub note: Option<String>,
-    pub cmd: Option<String>,
-}
-
-#[derive(Debug)]
+/// What a GPU is doing. A lease whose record cannot be read is
+/// `Leased(None)`.
+#[derive(Debug, PartialEq)]
 pub enum GpuState {
+    Leased(Option<Lease>),
     Reserved,
-    Leased(Lease),
     Busy(Vec<u32>),
     Free,
 }
+
+/// What each GPU is doing, by GPU index.
+pub type State = BTreeMap<u32, GpuState>;
 
 /// How many GPUs a claim asks for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,48 +56,23 @@ pub enum Want {
     All,
 }
 
-#[derive(Debug)]
-pub enum ClaimError {
-    /// Too few GPUs were free. Nothing was claimed. `wanted` is `None` when
-    /// any number would have done.
-    Shortfall {
-        wanted: Option<usize>,
-        state: State,
-    },
-    Io(io::Error),
+/// The lease directory of one machine.
+pub struct LeaseDir {
+    path: PathBuf,
 }
 
-impl From<io::Error> for ClaimError {
-    fn from(e: io::Error) -> Self {
-        ClaimError::Io(e)
-    }
+/// The directory's lock, held until this drops. Methods that read or take
+/// GPU locks require it, so a check never races a claim.
+pub struct DirLock {
+    _file: File,
 }
 
-/// Which leases a release targets.
-pub enum Which {
-    All,
-    Gpus(Vec<u32>),
-}
-
-/// What a release did to one GPU's lease.
-#[derive(Debug, PartialEq)]
-pub enum Outcome {
-    Released,
-    NoLease,
-    OtherUser(String),
-    OtherHost(String),
-    RunningJob { pid: u32, note: Option<String> },
-}
-
-/// The lease directory of one machine, as seen by one user.
-#[derive(Clone)]
-pub struct Leases {
-    pub dir: PathBuf,
-    /// The old directory that every machine shared. Leases of this machine
-    /// left there move into `dir`.
-    pub old_dir: Option<PathBuf>,
-    pub host: String,
-    pub user: String,
+/// GPUs locked for one lease. Dropping it closes this process's copies of the
+/// locks; a holder that inherited them keeps the GPUs.
+pub struct Claim {
+    gpus: Vec<u32>,
+    locks: Vec<File>,
+    paths: Vec<PathBuf>,
 }
 
 /// Seconds since the Unix epoch.
@@ -113,290 +87,228 @@ pub fn now() -> f64 {
 pub fn free(state: &State) -> Vec<u32> {
     state
         .iter()
-        .filter(|(_, gpu)| matches!(gpu, GpuState::Free))
+        .filter(|(_, gpu)| **gpu == GpuState::Free)
         .map(|(idx, _)| *idx)
         .collect()
 }
 
-fn alive(pid: u32) -> bool {
-    i32::try_from(pid).is_ok_and(|pid| kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH))
-}
-
-/// A lease binds while its process lives and it has not expired.
-fn live(lease: &Lease) -> bool {
-    lease.pid.is_none_or(alive) && lease.expires_at.is_none_or(|t| now() <= t)
+/// The lease recorded in the lock file at `path`, or `None` when the file is
+/// missing or does not hold a whole record.
+pub fn read(path: &Path) -> Option<Lease> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
     move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// Names of the lease files in `dir`, or none if it does not exist.
-fn lease_files(dir: &Path) -> io::Result<Vec<String>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(at(dir)(e)),
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        if let Ok(name) = entry.map_err(at(dir))?.file_name().into_string()
-            && name.starts_with("gpu")
-            && name.ends_with(".json")
-        {
-            names.push(name);
-        }
+/// Open a file of the lease directory for reading and writing. A missing file
+/// is created readable and writable by everyone, so the directory's own mode
+/// decides who takes part. An existing file is opened without O_CREAT, which
+/// `fs.protected_regular` refuses on other users' files in sticky
+/// directories.
+fn open_shared(path: &Path) -> io::Result<File> {
+    let open = || OpenOptions::new().read(true).write(true).open(path);
+    match open() {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        result => return result.map_err(at(path)),
     }
-    Ok(names)
-}
-
-/// The lease at `path`, or `None` when it is missing or unparseable.
-fn read(path: &Path) -> io::Result<Option<Lease>> {
-    match fs::read_to_string(path) {
-        Ok(text) => Ok(serde_json::from_str(&text).ok()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => {
+            file.set_permissions(Permissions::from_mode(0o666))
+                .map_err(at(path))?;
+            Ok(file)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => open().map_err(at(path)),
         Err(e) => Err(at(path)(e)),
     }
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(at(path)(e)),
-        _ => Ok(()),
-    }
+fn write_lease(file: &File, lease: &Lease) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(lease)?;
+    file.set_len(0)?;
+    file.write_all_at(text.as_bytes(), 0)
 }
 
-/// Take the exclusive lock in `dir`. It is held until the file drops.
-fn lock(dir: &Path) -> io::Result<File> {
-    fs::create_dir_all(dir).map_err(at(dir))?;
-    let path = dir.join(".lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o644)
-        .open(&path)
-        .map_err(at(&path))?;
-    file.lock().map_err(at(&path))?;
-    Ok(file)
-}
-
-impl Leases {
-    fn path(&self, idx: u32) -> PathBuf {
-        self.dir.join(format!("gpu{idx}.json"))
-    }
-
-    /// The lease on GPU `idx`, if any.
+impl LeaseDir {
+    /// The lease directory at `path`. A missing one is created
+    /// world-writable and sticky, like /tmp.
     ///
     /// # Errors
     ///
-    /// Fails when the lease file exists but cannot be read.
-    pub fn lease(&self, idx: u32) -> io::Result<Option<Lease>> {
-        read(&self.path(idx))
+    /// Fails when a missing directory cannot be created.
+    pub fn open(path: PathBuf) -> io::Result<LeaseDir> {
+        if !path.exists() {
+            fs::create_dir_all(&path).map_err(at(&path))?;
+            fs::set_permissions(&path, Permissions::from_mode(0o1777)).map_err(at(&path))?;
+        }
+        Ok(LeaseDir { path })
     }
 
-    /// A lease written on another machine, whose PID means nothing here.
-    pub fn is_foreign(&self, lease: &Lease) -> bool {
-        lease.host.as_ref().is_some_and(|host| *host != self.host)
-    }
-
-    /// Move this machine's leases out of the old shared directory.
+    /// Take the directory's lock, waiting while another caller holds it.
     ///
-    /// Holds the old lock so it cannot race an old copy of the tool. A hard
-    /// link never overwrites, so a lease already in `dir` wins. Leases from
-    /// other machines are left for those machines to move.
-    fn migrate(&self) -> io::Result<()> {
-        let Some(old_dir) = &self.old_dir else {
-            return Ok(());
+    /// # Errors
+    ///
+    /// Fails when the lock file cannot be opened or locked, for example
+    /// because the directory is not writable.
+    pub fn lock(&self) -> io::Result<DirLock> {
+        let path = self.path.join(".lock");
+        let file = open_shared(&path)?;
+        file.lock().map_err(at(&path))?;
+        Ok(DirLock { _file: file })
+    }
+
+    fn lock_path(&self, gpu: &Gpu) -> PathBuf {
+        self.path.join(format!("{}.lock", gpu.uuid))
+    }
+
+    /// Whether a process holds `gpu`'s lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the lock file exists but cannot be opened or tested.
+    pub fn is_leased(&self, _lock: &DirLock, gpu: &Gpu) -> io::Result<bool> {
+        let path = self.lock_path(gpu);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(at(&path)(e)),
         };
-        if lease_files(old_dir)?.is_empty() {
-            return Ok(());
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(at(&path)(e)),
         }
-
-        fs::create_dir_all(&self.dir).map_err(at(&self.dir))?;
-        let _lock = lock(old_dir)?;
-        for name in lease_files(old_dir)? {
-            let src = old_dir.join(&name);
-            match read(&src)? {
-                Some(lease) if !self.is_foreign(&lease) => {}
-                _ => continue,
-            }
-            match fs::hard_link(&src, self.dir.join(&name)) {
-                Ok(()) => remove_if_present(&src)?,
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(at(&src)(e)),
-            }
-        }
-        Ok(())
     }
 
-    /// Delete every lease of this machine whose process is gone or whose
-    /// expiry has passed.
-    fn reap(&self) -> io::Result<()> {
-        self.migrate()?;
-        for name in lease_files(&self.dir)? {
-            let path = self.dir.join(name);
-            match read(&path)? {
-                Some(lease) if self.is_foreign(&lease) || live(&lease) => {}
-                _ => remove_if_present(&path)?,
-            }
-        }
-        Ok(())
+    /// The lease recorded for `gpu`. It is stale when no process holds the
+    /// GPU's lock.
+    pub fn lease(&self, gpu: &Gpu) -> Option<Lease> {
+        read(&self.lock_path(gpu))
     }
 
-    /// Per-GPU state after reaping. The caller must hold the lock: a claim
-    /// creates its lease file empty and then writes it, and a reap that reads
-    /// it in between deletes it as dead.
-    fn state_locked(&self, gpus: &Gpus, reserved: &HashSet<u32>) -> io::Result<State> {
-        self.reap()?;
+    /// What each GPU in `gpus` is doing. A lease outranks a reservation, and
+    /// a reservation outranks compute processes.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a lock file cannot be tested.
+    pub fn state(
+        &self,
+        lock: &DirLock,
+        gpus: &[Gpu],
+        reserved: &HashSet<u32>,
+    ) -> io::Result<State> {
         let mut state = State::new();
-        for (&idx, pids) in gpus {
-            let gpu = if reserved.contains(&idx) {
+        for gpu in gpus {
+            let doing = if self.is_leased(lock, gpu)? {
+                GpuState::Leased(self.lease(gpu))
+            } else if reserved.contains(&gpu.index) {
                 GpuState::Reserved
-            } else if let Some(lease) = self.lease(idx)? {
-                GpuState::Leased(lease)
-            } else if !pids.is_empty() {
-                GpuState::Busy(pids.clone())
+            } else if !gpu.processes.is_empty() {
+                GpuState::Busy(gpu.processes.clone())
             } else {
                 GpuState::Free
             };
-            state.insert(idx, gpu);
+            state.insert(gpu.index, doing);
         }
         Ok(state)
     }
 
-    /// Reap dead leases, then report what each GPU in `gpus` is doing.
+    /// Lock the first unleased GPUs among `candidates`, in order, as many as
+    /// `want` asks for. Returns `None`, holding nothing, when too few are
+    /// unleased.
     ///
     /// # Errors
     ///
-    /// Fails when the lease directory cannot be locked, read or cleaned.
-    pub fn state(&self, gpus: &Gpus, reserved: &HashSet<u32>) -> io::Result<State> {
-        let _lock = lock(&self.dir)?;
-        self.state_locked(gpus, reserved)
-    }
-
-    /// Claim free GPUs for `terms`, all or nothing, and return their indices.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ClaimError::Shortfall`] when too few GPUs are free, and
-    /// [`ClaimError::Io`] when the lease directory fails. Either way no lease
-    /// is left behind.
+    /// Fails when a lock file cannot be opened or locked.
     pub fn claim(
         &self,
-        gpus: &Gpus,
-        reserved: &HashSet<u32>,
+        _lock: &DirLock,
+        candidates: &[&Gpu],
         want: Want,
-        terms: &Terms,
-    ) -> Result<Vec<u32>, ClaimError> {
-        let _lock = lock(&self.dir)?;
-        let state = self.state_locked(gpus, reserved)?;
-        let free = free(&state);
-        let count = match want {
-            Want::Exactly(n) => n,
-            Want::UpTo(n) => n.min(free.len()),
-            Want::All => free.len(),
+    ) -> io::Result<Option<Claim>> {
+        let limit = match want {
+            Want::Exactly(n) | Want::UpTo(n) => n,
+            Want::All => usize::MAX,
         };
-        if count == 0 || free.len() < count {
-            let wanted = matches!(want, Want::Exactly(_)).then_some(count);
-            return Err(ClaimError::Shortfall { wanted, state });
-        }
-
-        let chosen = &free[..count];
-        let acquired_at = now();
-        for (i, &idx) in chosen.iter().enumerate() {
-            let lease = Lease {
-                user: self.user.clone(),
-                host: Some(self.host.clone()),
-                pid: terms.pid,
-                acquired_at,
-                expires_at: terms.expires_at,
-                note: terms.note.clone(),
-                cmd: terms.cmd.clone(),
-                gpu: idx,
-            };
-            if let Err(e) = self.write(idx, &lease) {
-                self.remove(&chosen[..i])?;
-                return Err(e.into());
+        let mut claim = Claim {
+            gpus: Vec::new(),
+            locks: Vec::new(),
+            paths: Vec::new(),
+        };
+        for gpu in candidates {
+            if claim.gpus.len() == limit {
+                break;
+            }
+            let path = self.lock_path(gpu);
+            let file = open_shared(&path)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    claim.gpus.push(gpu.index);
+                    claim.locks.push(file);
+                    claim.paths.push(path);
+                }
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) => return Err(at(&path)(e)),
             }
         }
-        Ok(chosen.to_vec())
-    }
-
-    fn write(&self, idx: u32, lease: &Lease) -> io::Result<()> {
-        let path = self.path(idx);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .open(&path)
-            .map_err(at(&path))?;
-        file.write_all(serde_json::to_string_pretty(lease)?.as_bytes())
-            .map_err(at(&path))
-    }
-
-    /// Delete the leases on `gpus` whatever holds them.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a lease file exists but cannot be deleted.
-    pub fn remove(&self, gpus: &[u32]) -> io::Result<()> {
-        gpus.iter()
-            .try_for_each(|&idx| remove_if_present(&self.path(idx)))
-    }
-
-    /// Release this user's leases on this machine.
-    ///
-    /// A named GPU is freed whatever process holds it. [`Which::All`] spares a
-    /// lease whose process is alive and outside `lineage`, so one session
-    /// cannot drop another session's running job.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the lease directory cannot be locked, read or changed.
-    pub fn release(&self, which: Which, lineage: &HashSet<u32>) -> io::Result<Vec<(u32, Outcome)>> {
-        let _lock = lock(&self.dir)?;
-        self.reap()?;
-
-        let all = matches!(which, Which::All);
-        let mut targets = match which {
-            Which::All => lease_files(&self.dir)?
-                .iter()
-                .filter_map(|name| {
-                    name.strip_prefix("gpu")?
-                        .strip_suffix(".json")?
-                        .parse()
-                        .ok()
-                })
-                .collect(),
-            Which::Gpus(gpus) => gpus,
+        let enough = match want {
+            Want::Exactly(n) => claim.gpus.len() == n,
+            Want::UpTo(_) | Want::All => !claim.gpus.is_empty(),
         };
-        targets.sort_unstable();
+        Ok(enough.then_some(claim))
+    }
 
-        let mut outcomes = Vec::new();
-        for idx in targets {
-            let outcome = match self.lease(idx)? {
-                None => Outcome::NoLease,
-                Some(lease) if lease.user != self.user => Outcome::OtherUser(lease.user),
-                Some(lease) if self.is_foreign(&lease) => {
-                    Outcome::OtherHost(lease.host.unwrap_or_default())
-                }
-                Some(Lease {
-                    pid: Some(pid),
-                    note,
-                    ..
-                }) if all && !lineage.contains(&pid) && alive(pid) => {
-                    Outcome::RunningJob { pid, note }
-                }
-                Some(_) => {
-                    fs::remove_file(self.path(idx)).map_err(at(&self.path(idx)))?;
-                    Outcome::Released
-                }
-            };
-            outcomes.push((idx, outcome));
+    /// Wait up to `timeout` for `gpu`'s lock to be let go. Returns whether it
+    /// was.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the lock file cannot be tested.
+    pub fn wait_free(&self, lock: &DirLock, gpu: &Gpu, timeout: Duration) -> io::Result<bool> {
+        let start = Instant::now();
+        while self.is_leased(lock, gpu)? {
+            if start.elapsed() > timeout {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(50));
         }
-        Ok(outcomes)
+        Ok(true)
+    }
+}
+
+impl Claim {
+    /// The indices of the claimed GPUs, in claim order.
+    pub fn gpus(&self) -> &[u32] {
+        &self.gpus
+    }
+
+    /// This process's handles on the claimed locks.
+    pub fn locks(&self) -> &[File] {
+        &self.locks
+    }
+
+    /// A lock file of the claim, where a holder reads the lease.
+    pub fn path(&self) -> &Path {
+        &self.paths[0]
+    }
+
+    /// Record `lease` in every lock file of the claim.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a lock file cannot be written.
+    pub fn record(&self, lease: &Lease) -> io::Result<()> {
+        for (file, path) in self.locks.iter().zip(&self.paths) {
+            write_lease(file, lease).map_err(at(path))?;
+        }
+        Ok(())
     }
 }
 
