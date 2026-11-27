@@ -1,0 +1,64 @@
+# gpu-lease
+
+Claim NVIDIA GPUs on a shared machine so that concurrent jobs never land on the same GPU.
+
+## Description
+
+Checking `nvidia-smi` and then launching is a race. Two jobs that check within the same few seconds see the same free GPU and both take it. `gpu-lease` does the check and the claim inside one lock, so only one caller wins a GPU. A GPU is free when it has no lease and the NVIDIA driver reports no compute process on it. Reserved GPUs are skipped, and GPU 0 is reserved by default.
+
+Every user on a machine shares one lease directory. A lease is an `flock` on the GPU's lock file there, held by a small background process. The kernel drops the lock when that process exits, so a crashed job never leaves a stale lease. Only the lease's owner, or root, can release it.
+
+## Getting Started
+
+### Dependencies
+
+* Linux with an NVIDIA driver. `gpu-lease` loads `libnvidia-ml.so.1` when it runs.
+* Rust 1.89 or newer, to build it.
+
+### Installing
+
+From the repository root:
+
+```sh
+cargo install --locked --path crates/gpu-lease
+```
+
+Every user on a machine must resolve the same lease directory. `gpu-lease` uses `GPU_LEASE_DIR` if it is set. Otherwise, it uses `/var/lib/gpu-lease` if that exists, and else creates `/scratch/gpu-lease`. An admin sets up the canonical directory once per machine:
+
+```sh
+sudo install -d -m 1777 /var/lib/gpu-lease            # open to every user
+sudo install -d -m 3770 -g GROUP /var/lib/gpu-lease   # open to one group
+```
+
+### Executing program
+
+```sh
+gpu-lease status                                # what each GPU is doing
+gpu-lease run -n 1 -- python3 train.py          # lease for the job's lifetime
+gpu-lease run -n 2 -- launcher {gpus}           # pass the physical indices
+GPUS=$(gpu-lease acquire -n 2 --note "design")  # lease without a process
+gpu-lease release 1,2                           # or: gpu-lease release --all
+```
+
+* `run` sets `CUDA_VISIBLE_DEVICES` to the leased GPUs, so torch sees them as `cuda:0..N-1`. With `{gpus}` in the command, it passes the physical indices and leaves `CUDA_VISIBLE_DEVICES` alone. Do not mix the two forms.
+* An `acquire` lease expires after 12 hours. `--hours H` changes that, and `--pid PID` ties the lease to a process instead.
+* `--up-to N` claims as many free GPUs as it can, at most N. `--all` claims every free GPU.
+* `--allow-reserved` also leases reserved GPUs. `GPU_LEASE_RESERVED=0,1` changes which GPUs are reserved.
+
+## Help
+
+```sh
+gpu-lease --help
+gpu-lease run --help
+```
+
+`gpu-lease` is not a scheduler. It cannot stop a job that ignores it, and it has no queue. If nothing is free, wait and retry.
+
+## Authors
+
+Christian Ramirez (christian.ramirez1@umassmed.edu)
+
+## Acknowledgments
+
+* Jacob Schreiber's Python `gpu-lease`, whose commands and output this tool keeps.
+* The lock design of `snakemake-executor-plugin-local-gpu`, and the multiuser design of [redhat-et/gpulease](https://github.com/redhat-et/gpulease).
