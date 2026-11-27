@@ -533,3 +533,43 @@ fn prefer_tries_the_named_gpus_first_and_falls_back() {
     assert_eq!(preferred, "2\n");
     assert_eq!(fallback, "1\n", "3 is busy and 2 is leased");
 }
+
+#[test]
+fn wait_takes_a_gpu_once_it_frees_up() {
+    let machine = Machine::new(2);
+    machine.run(&["acquire", "--hours", "0.01"]);
+    let start = Instant::now();
+    let waiter = machine
+        .command(&["acquire", "--hours", "0.01", "--wait", "20"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(1500));
+    machine.run(&["release", "1"]);
+    let out = waiter.wait_with_output().unwrap();
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(stdout(&out), "1\n", "{}", stderr(&out));
+    assert!(stderr(&out).contains("gpu-lease: waiting for 1 GPU(s)"));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn wait_gives_up_when_its_time_runs_out() {
+    let machine = Machine::new(2);
+    machine.run(&["acquire", "--hours", "0.01"]);
+    let start = Instant::now();
+
+    let out = machine.run(&["acquire", "--wait", "1"]);
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("wanted 1 GPU(s), 0 free"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+}

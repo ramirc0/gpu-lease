@@ -13,7 +13,8 @@ use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
@@ -62,7 +63,7 @@ use process::{Process, lineage};
 /// GPUs with MIG enabled are refused, since leases cover whole GPUs.
 ///
 /// This is not a scheduler. Nothing stops a job that ignores the tool, and
-/// there is no queue. A caller that finds nothing free waits and retries.
+/// there is no queue: `--wait` retries until GPUs free up, in no set order.
 #[derive(Parser)]
 #[command(name = "gpu-lease", version)]
 struct Cli {
@@ -207,6 +208,10 @@ struct Count {
     #[arg(long, value_name = "GPUS")]
     prefer: Option<GpuList>,
 
+    /// Wait up to SECONDS for GPUs to free up, or `inf` to wait for good.
+    #[arg(long, default_value_t = 0.0, value_name = "SECONDS", value_parser = seconds)]
+    wait: f64,
+
     /// What the GPUs are for. Shown in status.
     #[arg(long)]
     note: Option<String>,
@@ -269,7 +274,8 @@ struct Caller {
 /// What a new lease is tied to, and why it was taken.
 struct Terms {
     job: Option<Process>,
-    expires_at: Option<f64>,
+    /// How long the lease lasts, in seconds, when no process ends it.
+    lifetime: Option<f64>,
     note: Option<String>,
     cmd: Option<String>,
 }
@@ -285,6 +291,16 @@ enum Outcome {
     RunningJob { pid: u32, note: Option<String> },
     NoExpiry,
     Stuck(String),
+}
+
+/// A number of seconds, at least 0, or `inf`.
+fn seconds(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(seconds) if seconds >= 0.0 => Ok(seconds),
+        _ => Err(format!(
+            "expected seconds of at least 0, or inf; got {text:?}"
+        )),
+    }
 }
 
 fn fail(msg: impl Display) -> ! {
@@ -384,9 +400,50 @@ fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], policy: &Policy, state:
     );
 }
 
-/// Claim GPUs and start the process that holds them, or exit 1 having
-/// claimed none.
-fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Terms) -> Vec<u32> {
+/// Claim GPUs and start the processes that hold them, retrying for up to
+/// --wait seconds. Exits 1 having claimed none when the wait runs out.
+fn take(dir: &LeaseDir, caller: &Caller, count: &Count, terms: &Terms) -> Vec<u32> {
+    let start = Instant::now();
+    let mut waiting = false;
+    loop {
+        let gpus = gpus();
+        let (policy, state) = match try_take(dir, caller, &gpus, count, terms) {
+            Ok(chosen) => return chosen,
+            Err(shortfall) => shortfall,
+        };
+        let wanted = match (&count.gpu, count.want()) {
+            (Some(list), _) => format!("GPU(s) {}", join_ids(&list.0)),
+            (None, Want::Exactly(n)) => format!("{n} GPU(s)"),
+            (None, Want::UpTo(_) | Want::All) => "any GPU(s)".to_string(),
+        };
+        let left = count.wait - start.elapsed().as_secs_f64();
+        if left <= 0.0 {
+            report(dir, caller, &gpus, &policy, &state);
+            let free = lease::free(&state).len();
+            fail(format!(
+                "wanted {wanted}, {free} free. Nothing claimed; wait and retry."
+            ));
+        }
+        if !waiting {
+            eprintln!("gpu-lease: waiting for {wanted}");
+            waiting = true;
+        }
+        // Jitter spreads out callers that wait together, so they do not
+        // retry in lockstep.
+        let jitter = now().fract();
+        thread::sleep(Duration::from_secs_f64(left.min(1.5 + jitter)));
+    }
+}
+
+/// Claim GPUs once and start the processes that hold them. Returns the
+/// policy and state that left too few GPUs when the claim falls short.
+fn try_take(
+    dir: &LeaseDir,
+    caller: &Caller,
+    gpus: &[Gpu],
+    count: &Count,
+    terms: &Terms,
+) -> Result<Vec<u32>, (Policy, State)> {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
     let policy = policy(dir, &lock);
     let barrier = |gpu: &Gpu| {
@@ -425,16 +482,7 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
         let state = dir
             .state(&lock, gpus, &policy, &caller.user)
             .unwrap_or_else(|e| fail(e));
-        report(dir, caller, gpus, &policy, &state);
-        let wanted = match (&count.gpu, count.want()) {
-            (Some(list), _) => format!("GPU(s) {}", join_ids(&list.0)),
-            (None, Want::Exactly(n)) => format!("{n} GPU(s)"),
-            (None, Want::UpTo(_) | Want::All) => "any GPU(s)".to_string(),
-        };
-        let free = lease::free(&state).len();
-        fail(format!(
-            "wanted {wanted}, {free} free. Nothing claimed; wait and retry."
-        ))
+        return Err((policy, state));
     };
 
     let acquired_at = now();
@@ -465,7 +513,7 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
             note: terms.note.clone(),
             cmd: terms.cmd.clone(),
             acquired_at,
-            expires_at: terms.expires_at,
+            expires_at: terms.lifetime.map(|seconds| acquired_at + seconds),
             overrode,
         };
         match start_holder(locked, lease) {
@@ -478,7 +526,7 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
             }
         }
     }
-    claim.iter().map(|locked| locked.index).collect()
+    Ok(claim.iter().map(|locked| locked.index).collect())
 }
 
 /// Record `lease` for `locked`, start the process that holds the lock, then
@@ -582,12 +630,12 @@ fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Opti
     });
     let terms = Terms {
         job,
-        expires_at: job.is_none().then(|| now() + hours * 3600.0),
+        lifetime: job.is_none().then_some(hours * 3600.0),
         note: count.note.clone(),
         cmd: None,
     };
+    let chosen = take(dir, caller, count, &terms);
     let gpus = gpus();
-    let chosen = take(dir, caller, &gpus, count, terms);
     let (policy, state) = snapshot(dir, caller, &gpus);
     report(dir, caller, &gpus, &policy, &state);
     println!("{}", join_ids(&chosen));
@@ -771,12 +819,12 @@ fn run(dir: &LeaseDir, caller: &Caller, count: &Count, cmd: &[String]) {
     let me = Process::current();
     let terms = Terms {
         job: Some(me),
-        expires_at: None,
+        lifetime: None,
         note: Some(note.clone()),
         cmd: Some(joined),
     };
+    let chosen = take(dir, caller, count, &terms);
     let gpus = gpus();
-    let chosen = take(dir, caller, &gpus, count, terms);
     let (policy, state) = snapshot(dir, caller, &gpus);
     report(dir, caller, &gpus, &policy, &state);
     let ids = join_ids(&chosen);
@@ -897,6 +945,19 @@ mod tests {
         assert!(parse(&["acquire", "--gpu", "1", "-n", "2"]).is_err());
         assert!(parse(&["acquire", "--gpu", "1", "--prefer", "2"]).is_err());
         assert!(parse(&["acquire", "--gpu", "1", "--all"]).is_err());
+    }
+
+    #[test]
+    fn wait_takes_seconds_or_inf_and_defaults_to_none() {
+        let wait_of = |args: &[&str]| match parse(args).unwrap() {
+            Action::Acquire { count, .. } | Action::Run { count, .. } => count.wait,
+            _ => panic!(),
+        };
+        assert_eq!(wait_of(&["acquire"]), 0.0);
+        assert_eq!(wait_of(&["acquire", "--wait", "90"]), 90.0);
+        assert_eq!(wait_of(&["run", "--wait", "inf", "--", "x"]), f64::INFINITY);
+        assert!(parse(&["acquire", "--wait", "-1"]).is_err());
+        assert!(parse(&["acquire", "--wait", "nan"]).is_err());
     }
 
     #[test]
