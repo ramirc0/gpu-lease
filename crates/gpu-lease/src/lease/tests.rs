@@ -54,7 +54,10 @@ fn claimed(dir: &LeaseDir, candidates: &[&Gpu], want: Want) -> Option<Vec<Locked
 /// A policy that reserves `gpus` and claims nothing.
 fn reserving(gpus: &[u32]) -> Policy {
     Policy {
-        reserved: gpus.iter().map(|&gpu| (gpu, "test".to_string())).collect(),
+        reserved: gpus
+            .iter()
+            .map(|gpu| (format!("GPU-{gpu}"), "test".to_string()))
+            .collect(),
         claims: BTreeMap::new(),
     }
 }
@@ -293,7 +296,11 @@ fn another_users_claim_shows_on_an_otherwise_free_gpu() {
     gpus[1].processes = vec![999];
     let policy = Policy {
         reserved: BTreeMap::new(),
-        claims: BTreeMap::from([(0, "alice".into()), (1, "alice".into()), (2, "me".into())]),
+        claims: BTreeMap::from([
+            ("GPU-0".into(), "alice".into()),
+            ("GPU-1".into(), "alice".into()),
+            ("GPU-2".into(), "me".into()),
+        ]),
     };
 
     let state = dir.state(&dir.lock().unwrap(), &gpus, &policy, "me");
@@ -321,7 +328,7 @@ fn a_policy_reads_back_as_written_in_a_shared_file() {
     let dir = lease_dir(&tmp);
     let policy = Policy {
         reserved: BTreeMap::new(),
-        claims: BTreeMap::from([(4, "alice".into())]),
+        claims: BTreeMap::from([("GPU-4".into(), "alice".into())]),
     };
     let lock = dir.lock().unwrap();
 

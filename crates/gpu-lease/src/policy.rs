@@ -8,15 +8,16 @@ use serde::{Deserialize, Serialize};
 
 /// Which GPUs each user may lease. It lives in the lease directory as
 /// `policy.json`, so every user sees the same one. Without that file, nothing
-/// is reserved or claimed.
+/// is reserved or claimed. GPUs are named by UUID, so a claim or reservation
+/// stays with its card when the driver renumbers the GPUs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Policy {
-    /// GPUs kept out of every user's pool, with the reason.
+    /// GPUs kept out of every user's pool, by UUID, with the reason.
     #[serde(default)]
-    pub reserved: BTreeMap<u32, String>,
-    /// GPUs kept for one user each, by user name.
+    pub reserved: BTreeMap<String, String>,
+    /// GPUs kept for one user each, by UUID, with the user's name.
     #[serde(default)]
-    pub claims: BTreeMap<u32, String>,
+    pub claims: BTreeMap<String, String>,
 }
 
 /// Why a user may not lease a GPU.
@@ -27,21 +28,22 @@ pub enum Barrier {
 }
 
 impl Policy {
-    /// Why `user` may not lease GPU `gpu`, if they may not. `allow_reserved`
-    /// lifts reservations, and `ignore_claims` lifts other users' claims.
+    /// Why `user` may not lease the GPU with UUID `gpu`, if they may not.
+    /// `allow_reserved` lifts reservations, and `ignore_claims` lifts other
+    /// users' claims.
     pub fn barrier(
         &self,
-        gpu: u32,
+        gpu: &str,
         user: &str,
         allow_reserved: bool,
         ignore_claims: bool,
     ) -> Option<Barrier> {
-        if let Some(note) = self.reserved.get(&gpu)
+        if let Some(note) = self.reserved.get(gpu)
             && !allow_reserved
         {
             return Some(Barrier::Reserved(note.clone()));
         }
-        match self.claims.get(&gpu) {
+        match self.claims.get(gpu) {
             Some(owner) if owner != user && !ignore_claims => {
                 Some(Barrier::ClaimedBy(owner.clone()))
             }
@@ -49,17 +51,17 @@ impl Policy {
         }
     }
 
-    /// What `user` sets aside by taking GPU `gpu`, with `reason` as the
-    /// reason given.
-    pub fn overrides(&self, gpu: u32, user: &str, reason: Option<&str>) -> Vec<Override> {
+    /// What `user` sets aside by taking the GPU with UUID `gpu`, with
+    /// `reason` as the reason given.
+    pub fn overrides(&self, gpu: &str, user: &str, reason: Option<&str>) -> Vec<Override> {
         let mut overrides = Vec::new();
-        if let Some(note) = self.reserved.get(&gpu) {
+        if let Some(note) = self.reserved.get(gpu) {
             overrides.push(Override::Reservation {
                 note: note.clone(),
                 reason: reason.map(String::from),
             });
         }
-        if let Some(owner) = self.claims.get(&gpu).filter(|owner| *owner != user) {
+        if let Some(owner) = self.claims.get(gpu).filter(|owner| *owner != user) {
             overrides.push(Override::Claim {
                 owner: owner.clone(),
                 reason: reason.unwrap_or_default().to_string(),
@@ -144,8 +146,8 @@ mod tests {
 
     fn policy() -> Policy {
         Policy {
-            reserved: BTreeMap::from([(0, "maintenance".into())]),
-            claims: BTreeMap::from([(4, "alice".into())]),
+            reserved: BTreeMap::from([("GPU-0".into(), "maintenance".into())]),
+            claims: BTreeMap::from([("GPU-4".into(), "alice".into())]),
         }
     }
 
@@ -159,35 +161,35 @@ mod tests {
     #[test]
     fn a_reservation_bars_everyone_unless_lifted() {
         let barred = Some(Barrier::Reserved("maintenance".into()));
-        assert_eq!(policy().barrier(0, "alice", false, false), barred);
+        assert_eq!(policy().barrier("GPU-0", "alice", false, false), barred);
         assert_eq!(
-            policy().barrier(0, "alice", false, true),
+            policy().barrier("GPU-0", "alice", false, true),
             barred,
             "claims only"
         );
-        assert_eq!(policy().barrier(0, "alice", true, false), None);
+        assert_eq!(policy().barrier("GPU-0", "alice", true, false), None);
     }
 
     #[test]
     fn a_claim_bars_everyone_but_its_owner_unless_ignored() {
         assert_eq!(
-            policy().barrier(4, "bob", false, false),
+            policy().barrier("GPU-4", "bob", false, false),
             Some(Barrier::ClaimedBy("alice".into()))
         );
-        assert_eq!(policy().barrier(4, "alice", false, false), None);
-        assert_eq!(policy().barrier(4, "bob", false, true), None);
-        assert_eq!(policy().barrier(5, "bob", false, false), None);
+        assert_eq!(policy().barrier("GPU-4", "alice", false, false), None);
+        assert_eq!(policy().barrier("GPU-4", "bob", false, true), None);
+        assert_eq!(policy().barrier("GPU-5", "bob", false, false), None);
     }
 
     #[test]
     fn taking_a_gpu_overrides_its_reservation_and_another_users_claim() {
         let both = Policy {
-            reserved: BTreeMap::from([(4, "maintenance".into())]),
+            reserved: BTreeMap::from([("GPU-4".into(), "maintenance".into())]),
             ..policy()
         };
 
         assert_eq!(
-            both.overrides(4, "bob", Some("deadline")),
+            both.overrides("GPU-4", "bob", Some("deadline")),
             [
                 Override::Reservation {
                     note: "maintenance".into(),
@@ -199,8 +201,12 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(policy().overrides(4, "alice", None), [], "your own claim");
-        assert_eq!(policy().overrides(5, "bob", None), []);
+        assert_eq!(
+            policy().overrides("GPU-4", "alice", None),
+            [],
+            "your own claim"
+        );
+        assert_eq!(policy().overrides("GPU-5", "bob", None), []);
     }
 
     #[test]
@@ -224,9 +230,9 @@ mod tests {
 
     #[test]
     fn a_policy_file_may_leave_out_either_map() {
-        let policy: Policy = serde_json::from_str(r#"{"claims": {"3": "bob"}}"#).unwrap();
+        let policy: Policy = serde_json::from_str(r#"{"claims": {"GPU-3": "bob"}}"#).unwrap();
         assert!(policy.reserved.is_empty());
-        assert_eq!(policy.claims[&3], "bob");
+        assert_eq!(policy.claims["GPU-3"], "bob");
     }
 
     #[test]

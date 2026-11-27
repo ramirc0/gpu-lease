@@ -318,17 +318,20 @@ fn shared_policy(dir: &LeaseDir, lock: &DirLock) -> Policy {
 }
 
 /// `shared` as this caller applies it: its reservations are replaced by
-/// GPU_LEASE_RESERVED when that is set.
-fn effective(shared: &Policy) -> Policy {
+/// the indices in GPU_LEASE_RESERVED, among `gpus`, when that is set.
+fn effective(shared: &Policy, gpus: &[Gpu]) -> Policy {
     let mut policy = shared.clone();
     if let Ok(list) = std::env::var("GPU_LEASE_RESERVED") {
         policy.reserved = list
             .split(',')
             .map(str::trim)
             .filter(|x| !x.is_empty())
-            .map(|x| match x.parse() {
-                Ok(gpu) => (gpu, "GPU_LEASE_RESERVED".to_string()),
-                Err(_) => fail(format!("bad GPU_LEASE_RESERVED entry {x:?}")),
+            .filter_map(|x| {
+                let index: u32 = x
+                    .parse()
+                    .unwrap_or_else(|_| fail(format!("bad GPU_LEASE_RESERVED entry {x:?}")));
+                let gpu = gpus.iter().find(|gpu| gpu.index == index)?;
+                Some((gpu.uuid.clone(), "GPU_LEASE_RESERVED".to_string()))
             })
             .collect();
     }
@@ -388,7 +391,7 @@ fn colors(stream: &impl IsTerminal) -> bool {
 /// The policy and what each GPU is doing, read under the directory's lock.
 fn snapshot(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu]) -> (Policy, State) {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
-    let policy = effective(&shared_policy(dir, &lock));
+    let policy = effective(&shared_policy(dir, &lock), gpus);
     let state = dir.state(&lock, gpus, &policy, &caller.user);
     (policy, state)
 }
@@ -451,10 +454,10 @@ fn try_take(
 ) -> Result<Vec<u32>, (Policy, State)> {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
     let shared = shared_policy(dir, &lock);
-    let policy = effective(&shared);
+    let policy = effective(&shared, gpus);
     let barrier = |gpu: &Gpu| {
         policy.barrier(
-            gpu.index,
+            &gpu.uuid,
             &caller.user,
             count.allow_reserved,
             count.ignore_claims,
@@ -498,7 +501,7 @@ fn try_take(
     let acquired_at = now();
     let mut holders = Vec::new();
     for locked in &claim {
-        let overrides = shared.overrides(locked.index, &caller.user, count.reason.as_deref());
+        let overrides = shared.overrides(&locked.uuid, &caller.user, count.reason.as_deref());
         for taken in &overrides {
             let entry = format!("took GPU {}, overriding {taken}", locked.index);
             dir.audit(&lock, &caller.user, &entry)
@@ -561,20 +564,23 @@ fn change_policy(
     caller: &Caller,
     list: &GpuList,
     entry: &str,
-    change: impl Fn(&mut Policy, u32) -> String,
+    change: impl Fn(&mut Policy, &Gpu) -> String,
 ) {
     let known = gpus();
-    if let Some(gpu) = list
+    let named: Vec<&Gpu> = list
         .0
         .iter()
-        .find(|&&gpu| !known.iter().any(|k| k.index == gpu))
-    {
-        fail(format!("this machine has no GPU {gpu}"));
-    }
+        .map(|&index| {
+            known
+                .iter()
+                .find(|gpu| gpu.index == index)
+                .unwrap_or_else(|| fail(format!("this machine has no GPU {index}")))
+        })
+        .collect();
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
     let mut policy = dir.policy(&lock).unwrap_or_else(|e| fail(e));
-    for &gpu in &list.0 {
-        eprintln!("GPU {gpu}: {}", change(&mut policy, gpu));
+    for gpu in named {
+        eprintln!("GPU {}: {}", gpu.index, change(&mut policy, gpu));
     }
     dir.set_policy(&lock, &policy).unwrap_or_else(|e| fail(e));
     dir.audit(&lock, &caller.user, entry)
@@ -588,7 +594,7 @@ fn claim(dir: &LeaseDir, caller: &Caller, list: &GpuList, user: Option<String>) 
     }
     let entry = format!("claim GPUs {} for {user}", join_ids(&list.0));
     change_policy(dir, caller, list, &entry, |policy, gpu| {
-        match policy.claims.insert(gpu, user.clone()) {
+        match policy.claims.insert(gpu.uuid.clone(), user.clone()) {
             Some(old) if old != user => format!("claimed for {user}, was {old}'s"),
             _ => format!("claimed for {user}"),
         }
@@ -598,7 +604,7 @@ fn claim(dir: &LeaseDir, caller: &Caller, list: &GpuList, user: Option<String>) 
 fn unclaim(dir: &LeaseDir, caller: &Caller, list: &GpuList) {
     let entry = format!("unclaim GPUs {}", join_ids(&list.0));
     change_policy(dir, caller, list, &entry, |policy, gpu| {
-        match policy.claims.remove(&gpu) {
+        match policy.claims.remove(&gpu.uuid) {
             Some(owner) => format!("no longer claimed for {owner}"),
             None => "was not claimed".into(),
         }
@@ -609,7 +615,7 @@ fn reserve(dir: &LeaseDir, caller: &Caller, list: &GpuList, note: Option<String>
     let note = note.unwrap_or_else(|| format!("reserved by {}", caller.user));
     let entry = format!("reserve GPUs {}: {note}", join_ids(&list.0));
     change_policy(dir, caller, list, &entry, |policy, gpu| {
-        policy.reserved.insert(gpu, note.clone());
+        policy.reserved.insert(gpu.uuid.clone(), note.clone());
         format!("reserved, {note}")
     });
 }
@@ -617,7 +623,7 @@ fn reserve(dir: &LeaseDir, caller: &Caller, list: &GpuList, note: Option<String>
 fn unreserve(dir: &LeaseDir, caller: &Caller, list: &GpuList) {
     let entry = format!("unreserve GPUs {}", join_ids(&list.0));
     change_policy(dir, caller, list, &entry, |policy, gpu| {
-        match policy.reserved.remove(&gpu) {
+        match policy.reserved.remove(&gpu.uuid) {
             Some(_) => "no longer reserved".into(),
             None => "was not reserved".into(),
         }

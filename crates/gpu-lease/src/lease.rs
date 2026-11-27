@@ -82,6 +82,7 @@ pub struct DirLock {
 /// copy; a holder that inherited the lock keeps the GPU.
 pub struct Locked {
     pub index: u32,
+    pub uuid: String,
     file: File,
     path: PathBuf,
 }
@@ -290,7 +291,7 @@ impl LeaseDir {
                 state.insert(gpu.index, GpuState::Unusable(problem.clone()));
                 continue;
             }
-            let claim = policy.claims.get(&gpu.index).filter(|owner| *owner != user);
+            let claim = policy.claims.get(&gpu.uuid).filter(|owner| *owner != user);
             let leased = match self.is_leased(lock, gpu) {
                 Ok(leased) => leased,
                 Err(e) => {
@@ -300,7 +301,7 @@ impl LeaseDir {
             };
             let doing = if leased {
                 GpuState::Leased(self.lease(gpu))
-            } else if let Some(note) = policy.reserved.get(&gpu.index) {
+            } else if let Some(note) = policy.reserved.get(&gpu.uuid) {
                 GpuState::Reserved(note.clone())
             } else if !gpu.processes.is_empty() {
                 GpuState::Busy(gpu.processes.clone())
@@ -377,6 +378,7 @@ impl LeaseDir {
             if file.try_lock().is_ok() {
                 claim.push(Locked {
                     index: gpu.index,
+                    uuid: gpu.uuid.clone(),
                     file,
                     path,
                 });

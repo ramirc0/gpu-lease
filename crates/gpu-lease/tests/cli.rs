@@ -24,7 +24,7 @@ impl Machine {
     fn new(gpus: u32) -> Machine {
         let machine = Machine::bare(gpus);
         fs::create_dir_all(machine.leases()).unwrap();
-        let policy = r#"{"reserved": {"0": "kept free"}}"#;
+        let policy = r#"{"reserved": {"GPU-0": "kept free"}}"#;
         fs::write(machine.leases().join("policy.json"), policy).unwrap();
         machine
     }
@@ -57,6 +57,16 @@ impl Machine {
             Value::from(list).to_string(),
         )
         .unwrap();
+    }
+
+    /// Renumber the GPUs: the card at index `i` gets `uuids[i]`.
+    fn renumber(&self, uuids: &[&str]) {
+        let path = self.tmp.path().join("gpus.json");
+        let mut list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for (index, uuid) in uuids.iter().enumerate() {
+            list[index]["uuid"] = json!(uuid);
+        }
+        fs::write(&path, list.to_string()).unwrap();
     }
 
     /// Make the driver report `problem` for GPU `index`.
@@ -716,4 +726,16 @@ fn a_gpu_the_driver_reports_a_problem_with_is_shown_and_never_leased() {
     assert_eq!(named.status.code(), Some(1));
     assert!(stderr(&named).contains("GPU 1 is unusable: NVML: the GPU has fallen off the bus"));
     assert_eq!(stdout(&taken), "2\n", "{}", stderr(&taken));
+}
+
+#[test]
+fn a_claim_stays_with_its_card_when_the_gpus_are_renumbered() {
+    let machine = Machine::new(3);
+    machine.run(&["claim", "2", "--for", "root"]);
+
+    machine.renumber(&["GPU-0", "GPU-2", "GPU-1"]);
+    let report = machine.report();
+
+    assert_eq!(report["gpus"][1]["claimed_by"], "root", "{report}");
+    assert_eq!(report["gpus"][2]["claimed_by"], Value::Null, "{report}");
 }

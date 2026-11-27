@@ -56,8 +56,8 @@ pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], policy: &Policy, state: &
                 "utilization": gpu.utilization,
                 "state": name(doing),
                 "lease": lease,
-                "reserved": policy.reserved.get(&gpu.index),
-                "claimed_by": policy.claims.get(&gpu.index),
+                "reserved": policy.reserved.get(&gpu.uuid),
+                "claimed_by": policy.claims.get(&gpu.uuid),
                 "problem": problem,
                 "processes": processes,
             })
@@ -239,7 +239,7 @@ fn row(caller: &Caller, gpu: &Gpu, policy: &Policy, doing: &GpuState) -> Row {
         GpuState::Claimed(owner) => (owner.clone(), none(), String::new(), Paint::Magenta),
         GpuState::Unusable(why) => (none(), none(), why.clone(), Paint::Red),
         GpuState::Free => {
-            let mine = policy.claims.get(&gpu.index) == Some(&caller.user);
+            let mine = policy.claims.get(&gpu.uuid) == Some(&caller.user);
             let details = if mine { "claimed for you" } else { "" };
             (none(), none(), details.to_string(), Paint::Green)
         }
@@ -435,7 +435,10 @@ mod tests {
     fn claims_show_whose_they_are() {
         let policy = Policy {
             reserved: BTreeMap::new(),
-            claims: BTreeMap::from([(0, "alice".into()), (1, "me".into())]),
+            claims: BTreeMap::from([
+                ("GPU-0".into(), "alice".into()),
+                ("GPU-1".into(), "me".into()),
+            ]),
         };
         let state = State::from([(0, GpuState::Claimed("alice".into())), (1, GpuState::Free)]);
 

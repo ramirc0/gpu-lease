@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- `policy.json` names GPUs by UUID, so a claim or reservation stays with its card when the driver renumbers the GPUs. Commands still take indices.
 - A GPU with MIG enabled, or one the driver reports an error for, shows as `unusable` and is never leased, while the other GPUs keep working. Before, either stopped every command.
 - Leases list the reservations and claims they overrode under `overrides`, in place of `overrode`. This changes `status --json`.
 
