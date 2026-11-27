@@ -693,12 +693,25 @@ fn a_waiting_caller_still_starts_holders_after_its_binary_is_replaced() {
     machine.run(&["acquire", "--hours", "0.01"]);
     let program = machine.tmp.path().join("gpu-lease");
     fs::copy(BIN, &program).unwrap();
-    let waiter = machine
-        .command_of(&program, &["acquire", "--hours", "0.01", "--wait", "20"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    // A process that another test thread forks while the copy is written
+    // holds it open for writing until it execs, so running the copy at once
+    // can fail with "text file busy".
+    let waiter = (0..100)
+        .find_map(|_| {
+            let started = machine
+                .command_of(&program, &["acquire", "--hours", "0.01", "--wait", "20"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn();
+            match started {
+                Err(e) if e.raw_os_error() == Some(nix::errno::Errno::ETXTBSY as i32) => {
+                    thread::sleep(Duration::from_millis(10));
+                    None
+                }
+                started => Some(started.unwrap()),
+            }
+        })
+        .expect("the copy stays busy");
 
     thread::sleep(Duration::from_millis(1000));
     let upgrade = machine.tmp.path().join("gpu-lease.new");

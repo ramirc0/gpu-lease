@@ -115,6 +115,22 @@ pub fn lineage() -> HashSet<u32> {
     pids
 }
 
+/// Start `program` and wait until it has replaced the forked copy of this
+/// process, whose command line it shows until then.
+#[cfg(test)]
+pub fn spawned(program: &mut std::process::Command) -> std::process::Child {
+    let me = command(std::process::id());
+    let child = program.spawn().unwrap();
+    for _ in 0..1000 {
+        let now = command(child.id());
+        if now.is_some() && now != me {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    child
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
@@ -162,7 +178,7 @@ mod tests {
 
     #[test]
     fn owner_and_command_describe_a_running_process() {
-        let mut child = Command::new("sleep").args(["5", "--"]).spawn().unwrap();
+        let mut child = spawned(Command::new("sleep").args(["5", "--"]));
         let me = User::from_uid(Uid::current()).unwrap().unwrap().name;
 
         let who = owner(child.id());

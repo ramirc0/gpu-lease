@@ -408,10 +408,8 @@ mod tests {
 
     #[test]
     fn an_unleased_process_shows_its_owner_and_a_clipped_command() {
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 30; :", &"a".repeat(100)])
-            .spawn()
-            .unwrap();
+        let mut child =
+            process::spawned(Command::new("sh").args(["-c", "sleep 30; :", &"a".repeat(100)]));
         let mut list = gpus(1);
         list[0].processes = vec![child.id(), 1];
         let state = State::from([(0, GpuState::Busy(list[0].processes.clone()))]);
