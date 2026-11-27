@@ -83,7 +83,7 @@ gpu-lease reserve 0 --note "maintenance"
 gpu-lease unreserve 0
 ```
 
-Every policy change goes to `audit.log` in the lease directory. So does every lease that takes a reserved or claimed GPU.
+The audit log in the lease directory records every policy change, and every lease's start, renewal and end. A lease's start lists the reservations and claims it overrode. `references/admin.md` has the format.
 
 ## When Something Fails
 

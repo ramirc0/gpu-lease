@@ -13,14 +13,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A GPU whose lock file a user cannot open shows as `unusable` in `status`, with who can fix it, and claims skip it. Before, the error stopped the whole command.
 - Each command opens up files of the lease directory that lack `rw-rw-rw-`, when their owner or root runs it.
 - An error that names the mode, the owner and the fix when the lease directory is closed to the caller.
-- `audit.log` records every lease that takes a reserved GPU, through `--allow-reserved` or `GPU_LEASE_RESERVED`, with `--reason` when given.
+- The audit log records every lease's start, renewal and end, with who released it or why it ended. A lease that takes a reserved GPU, through `--allow-reserved` or `GPU_LEASE_RESERVED`, lists that reservation in its start, with `--reason` when given.
 
 ### Changed
 
 - `policy.json` names GPUs by UUID, so a claim or reservation stays with its card when the driver renumbers the GPUs. Commands still take indices.
 - A GPU with MIG enabled, or one the driver reports an error for, shows as `unusable` and is never leased, while the other GPUs keep working. Before, either stopped every command.
+- The audit log is one JSON object per line, with local time, host, user, GPU and event, in a file per month such as `audit-2026-11.log`. `audit.log` and its text lines are no longer written.
 - Leases list the reservations and claims they overrode under `overrides`, in place of `overrode`. This changes `status --json`.
-
 - The lease directory is fixed when `gpu-lease` is built, from `GPU_LEASE_DIR`, and defaults to `/scratch/gpu-lease`.
 
 ### Removed

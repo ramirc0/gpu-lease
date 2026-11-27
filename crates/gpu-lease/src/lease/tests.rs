@@ -352,29 +352,6 @@ fn an_unreadable_policy_is_an_error_not_a_default() {
 }
 
 #[test]
-fn the_audit_log_gains_one_stamped_line_per_entry() {
-    let tmp = TempDir::new().unwrap();
-    let dir = lease_dir(&tmp);
-    let lock = dir.lock().unwrap();
-
-    dir.audit(&lock, "alice", "claim GPUs 4 for alice").unwrap();
-    dir.audit(&lock, "bob", "unclaim GPUs 4").unwrap();
-
-    let log = fs::read_to_string(dir.path.join("audit.log")).unwrap();
-    let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines.len(), 2, "{log}");
-    assert!(
-        lines[0].ends_with("Z alice claim GPUs 4 for alice"),
-        "{log}"
-    );
-    assert!(lines[1].ends_with("Z bob unclaim GPUs 4"), "{log}");
-    assert!(
-        lines[0].starts_with("20") && lines[0].as_bytes()[10] == b'T',
-        "{log}"
-    );
-}
-
-#[test]
 fn a_file_left_closed_is_opened_up_again() {
     let tmp = TempDir::new().unwrap();
     let dir = lease_dir(&tmp);

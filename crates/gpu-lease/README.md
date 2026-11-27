@@ -61,7 +61,15 @@ gpu-lease reserve 0 --note "maintenance"        # keep GPUs from everyone
 * `--wait SECONDS` keeps trying until GPUs free up, and `--wait inf` waits for good. The default, 0, fails at once.
 * `--allow-reserved` also leases reserved GPUs, with an optional `--reason`. `GPU_LEASE_RESERVED=0,1` replaces the reservations for one caller.
 * Inside a container, bind the host's lease directory in, as with `apptainer exec --bind /scratch`, or run `gpu-lease` on the host. A lease in a directory private to the container protects nothing, so `gpu-lease` refuses to create one there.
-* `--ignore-claims --reason TEXT` takes GPUs that other users claimed. Every change to claims or reservations, and every override, goes to `audit.log` in the lease directory.
+* `--ignore-claims --reason TEXT` takes GPUs that other users claimed.
+* The audit log in the lease directory records every lease's start, renewal and end, and every change to claims or reservations. A lease's start lists the claims and reservations it overrode. Each month has its own file of JSON lines, such as `audit-2026-11.log`, which `jq` and DuckDB read:
+
+```sh
+jq -c 'select(.event == "start" and .overrides != [])' /scratch/gpu-lease/audit-*.log
+duckdb -c "SELECT user, sum(held_seconds) / 3600 AS gpu_hours
+           FROM read_json('/scratch/gpu-lease/audit-*.log')
+           WHERE event = 'end' GROUP BY user"
+```
 
 ## Help
 

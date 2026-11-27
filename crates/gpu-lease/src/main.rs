@@ -1,5 +1,6 @@
 //! Claim GPUs atomically so concurrent jobs do not collide. See `gpu-lease --help`.
 
+mod audit;
 mod gpu;
 mod holder;
 mod lease;
@@ -20,6 +21,7 @@ use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
 use nix::unistd::{Uid, User, gethostname};
 
+use audit::{Cause, Event};
 use gpu::Gpu;
 use holder::HoldArgs;
 use lease::{DirLock, Lease, LeaseDir, Locked, State, Want, now};
@@ -39,10 +41,13 @@ use process::{Process, lineage};
 /// the test.
 ///
 /// The policy reserves GPUs for everyone and claims GPUs for one user. A new
-/// machine reserves and claims nothing. `reserve` and `claim` change it, and every change goes to
-/// the audit log in the lease directory. So does every lease that takes a
-/// reserved or claimed GPU. GPU_LEASE_RESERVED overrides the reservations for
-/// one caller.
+/// machine reserves and claims nothing. `reserve` and `claim` change it.
+/// GPU_LEASE_RESERVED overrides the reservations for one caller.
+///
+/// The audit log in the lease directory holds one JSON object per line for
+/// every policy change and for every lease's start, renewal and end, in a
+/// file per month such as audit-2026-11.log. A lease's start lists the
+/// reservations and claims it overrode.
 ///
 /// Every user on a machine shares one lease directory. It is fixed when
 /// gpu-lease is built, from GPU_LEASE_DIR, and defaults to /scratch/gpu-lease.
@@ -518,13 +523,15 @@ fn try_take(
 
     let acquired_at = now();
     let mut holders = Vec::new();
+    let mut leases = Vec::new();
+    let give_up = |holders: Vec<Process>, why: String| -> ! {
+        for holder in holders {
+            let _ = holder::stop(holder);
+        }
+        fail(why)
+    };
     for locked in &claim {
         let overrides = shared.overrides(&locked.uuid, &caller.user, count.reason.as_deref());
-        for taken in &overrides {
-            let entry = format!("took GPU {}, overriding {taken}", locked.index);
-            dir.audit(&lock, &caller.user, &entry)
-                .unwrap_or_else(|e| fail(e));
-        }
         let lease = Lease {
             user: caller.user.clone(),
             uid: caller.uid,
@@ -537,14 +544,22 @@ fn try_take(
             expires_at: terms.lifetime.map(|seconds| acquired_at + seconds),
             overrides,
         };
-        match start_holder(locked, lease) {
+        match start_holder(locked, lease.clone()) {
             Ok(holder) => holders.push(holder),
-            Err(e) => {
-                for holder in holders {
-                    let _ = holder::stop(holder);
-                }
-                fail(format!("cannot start the lease holder: {e}"));
-            }
+            Err(e) => give_up(holders, format!("cannot start the lease holder: {e}")),
+        }
+        leases.push(lease);
+    }
+    for (locked, lease) in claim.iter().zip(&leases) {
+        let start = Event::Start {
+            job: lease.job.map(|job| job.pid),
+            expires: lease.expires_at.map(audit::local),
+            note: lease.note.as_deref(),
+            cmd: lease.cmd.as_deref(),
+            overrides: &lease.overrides,
+        };
+        if let Err(e) = audit::record(dir.path(), &lease.user, locked.index, &locked.uuid, &start) {
+            give_up(holders, format!("nothing claimed: {e}"));
         }
     }
     Ok(claim.iter().map(|locked| locked.index).collect())
@@ -576,12 +591,12 @@ fn status(dir: &LeaseDir, caller: &Caller, json: bool) {
 }
 
 /// Change the policy on each GPU in `list` with `change`, which says what it
-/// did, then log `entry` to the audit log.
+/// did, then log `event` for each to the audit log.
 fn change_policy(
     dir: &LeaseDir,
     caller: &Caller,
     list: &GpuList,
-    entry: &str,
+    event: &Event,
     change: impl Fn(&mut Policy, &Gpu) -> String,
 ) {
     let known = gpus();
@@ -597,12 +612,14 @@ fn change_policy(
         .collect();
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
     let mut policy = dir.policy(&lock).unwrap_or_else(|e| fail(e));
-    for gpu in named {
+    for gpu in &named {
         eprintln!("GPU {}: {}", gpu.index, change(&mut policy, gpu));
     }
     dir.set_policy(&lock, &policy).unwrap_or_else(|e| fail(e));
-    dir.audit(&lock, &caller.user, entry)
-        .unwrap_or_else(|e| fail(e));
+    for gpu in named {
+        audit::record(dir.path(), &caller.user, gpu.index, &gpu.uuid, event)
+            .unwrap_or_else(|e| fail(e));
+    }
 }
 
 fn claim(dir: &LeaseDir, caller: &Caller, list: &GpuList, user: Option<String>) {
@@ -610,8 +627,8 @@ fn claim(dir: &LeaseDir, caller: &Caller, list: &GpuList, user: Option<String>) 
     if !matches!(User::from_name(&user), Ok(Some(_))) {
         fail(format!("no user is named {user}"));
     }
-    let entry = format!("claim GPUs {} for {user}", join_ids(&list.0));
-    change_policy(dir, caller, list, &entry, |policy, gpu| {
+    let event = Event::Claim { owner: &user };
+    change_policy(dir, caller, list, &event, |policy, gpu| {
         match policy.claims.insert(gpu.uuid.clone(), user.clone()) {
             Some(old) if old != user => format!("claimed for {user}, was {old}'s"),
             _ => format!("claimed for {user}"),
@@ -620,32 +637,38 @@ fn claim(dir: &LeaseDir, caller: &Caller, list: &GpuList, user: Option<String>) 
 }
 
 fn unclaim(dir: &LeaseDir, caller: &Caller, list: &GpuList) {
-    let entry = format!("unclaim GPUs {}", join_ids(&list.0));
-    change_policy(dir, caller, list, &entry, |policy, gpu| {
-        match policy.claims.remove(&gpu.uuid) {
+    change_policy(
+        dir,
+        caller,
+        list,
+        &Event::Unclaim,
+        |policy, gpu| match policy.claims.remove(&gpu.uuid) {
             Some(owner) => format!("no longer claimed for {owner}"),
             None => "was not claimed".into(),
-        }
-    });
+        },
+    );
 }
 
 fn reserve(dir: &LeaseDir, caller: &Caller, list: &GpuList, note: Option<String>) {
     let note = note.unwrap_or_else(|| format!("reserved by {}", caller.user));
-    let entry = format!("reserve GPUs {}: {note}", join_ids(&list.0));
-    change_policy(dir, caller, list, &entry, |policy, gpu| {
+    let event = Event::Reserve { note: &note };
+    change_policy(dir, caller, list, &event, |policy, gpu| {
         policy.reserved.insert(gpu.uuid.clone(), note.clone());
         format!("reserved, {note}")
     });
 }
 
 fn unreserve(dir: &LeaseDir, caller: &Caller, list: &GpuList) {
-    let entry = format!("unreserve GPUs {}", join_ids(&list.0));
-    change_policy(dir, caller, list, &entry, |policy, gpu| {
-        match policy.reserved.remove(&gpu.uuid) {
+    change_policy(
+        dir,
+        caller,
+        list,
+        &Event::Unreserve,
+        |policy, gpu| match policy.reserved.remove(&gpu.uuid) {
             Some(_) => "no longer reserved".into(),
             None => "was not reserved".into(),
-        }
-    });
+        },
+    );
 }
 
 fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Option<u32>) {
@@ -684,6 +707,14 @@ fn refusal(lease: &Lease, caller: &Caller, all: bool, lineage: &HashSet<u32>) ->
     }
 }
 
+/// Append `event` about `lease` on `gpu` to the audit log. A failure is only
+/// reported, since the release or renewal it describes is already done.
+fn log(dir: &LeaseDir, lease: &Lease, gpu: &Gpu, event: &Event) {
+    if let Err(e) = audit::record(dir.path(), &lease.user, gpu.index, &gpu.uuid, event) {
+        eprintln!("gpu-lease: {e}");
+    }
+}
+
 /// Stop the holder of `gpu`'s lease and wait for its lock to go.
 fn release_one(
     dir: &LeaseDir,
@@ -711,7 +742,15 @@ fn release_one(
         return Outcome::Stuck(format!("cannot stop its holder, PID {}: {e}", holder.pid));
     }
     match dir.wait_free(lock, gpu, Duration::from_secs(5)) {
-        Ok(true) => Outcome::Done,
+        Ok(true) => {
+            let end = Event::End {
+                cause: Cause::Released,
+                by: Some(&caller.user),
+                held_seconds: (now() - lease.acquired_at) as u64,
+            };
+            log(dir, &lease, gpu, &end);
+            Outcome::Done
+        }
         Ok(false) => Outcome::Stuck(format!("its holder, PID {}, kept the lock", holder.pid)),
         Err(e) => fail(e),
     }
@@ -734,8 +773,14 @@ fn renew_one(dir: &LeaseDir, lock: &DirLock, caller: &Caller, gpu: &Gpu, hours: 
     if lease.expires_at.is_none() {
         return Outcome::NoExpiry;
     }
-    lease.expires_at = Some(now() + hours * 3600.0);
+    let expires_at = now() + hours * 3600.0;
+    lease.expires_at = Some(expires_at);
     dir.rewrite(lock, gpu, &lease).unwrap_or_else(|e| fail(e));
+    let renewal = Event::Renew {
+        by: &caller.user,
+        expires: audit::local(expires_at),
+    };
+    log(dir, &lease, gpu, &renewal);
     Outcome::Done
 }
 

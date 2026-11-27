@@ -4,7 +4,8 @@
 //! `flock` on that file, and the file records who holds it. The kernel drops
 //! the lock when its last holder exits, so a crash never leaves a stale lease.
 //! A lock on `.lock` serializes every check-and-claim. The directory also
-//! holds the shared `policy.json` and an `audit.log` of changes to it.
+//! holds the shared `policy.json`, and the audit log that [`crate::audit`]
+//! writes.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
@@ -165,12 +166,18 @@ fn open_read(path: &Path) -> io::Result<Option<File>> {
 /// is created readable and writable by everyone, so the directory's own mode
 /// decides who takes part. An existing file is opened without O_CREAT, which
 /// `fs.protected_regular` refuses on other users' files in sticky
-/// directories. Like [`open_read`], it never follows a symbolic link.
-fn open_shared(path: &Path) -> io::Result<File> {
+/// directories. Like [`open_read`], it never follows a symbolic link. With
+/// `append`, every write goes to the end of the file.
+///
+/// # Errors
+///
+/// Fails when the file cannot be opened or created.
+pub fn open_shared(path: &Path, append: bool) -> io::Result<File> {
     let open = |create: bool| {
         OpenOptions::new()
             .read(true)
             .write(true)
+            .append(append)
             .create_new(create)
             .custom_flags(O_NOFOLLOW)
             .open(path)
@@ -202,7 +209,7 @@ fn read_policy(path: &Path) -> io::Result<Option<Policy>> {
 /// Replace the contents of the shared file at `path` with `value` as JSON.
 fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let text = serde_json::to_string_pretty(value)? + "\n";
-    let file = open_shared(path)?;
+    let file = open_shared(path, false)?;
     file.set_len(0).map_err(at(path))?;
     file.write_all_at(text.as_bytes(), 0).map_err(at(path))
 }
@@ -268,7 +275,7 @@ impl LeaseDir {
     /// because the directory is not writable.
     pub fn lock(&self) -> io::Result<DirLock> {
         let path = self.path.join(".lock");
-        let file = open_shared(&path)?;
+        let file = open_shared(&path, false)?;
         file.lock().map_err(at(&path))?;
         Ok(DirLock { _file: file })
     }
@@ -365,20 +372,6 @@ impl LeaseDir {
         write_json(&self.path.join("policy.json"), policy)
     }
 
-    /// Append `entry` to the audit log, after the time and `user`.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the audit log cannot be written.
-    pub fn audit(&self, _lock: &DirLock, user: &str, entry: &str) -> io::Result<()> {
-        let path = self.path.join("audit.log");
-        let file = open_shared(&path)?;
-        let time = jiff::Timestamp::from_second(now() as i64).unwrap_or_default();
-        let line = format!("{time} {user} {entry}\n");
-        let end = file.metadata().map_err(at(&path))?.len();
-        file.write_all_at(line.as_bytes(), end).map_err(at(&path))
-    }
-
     /// Lock the first unleased GPUs among `candidates`, in order, as many as
     /// `want` asks for. Returns `None`, holding nothing, when too few are
     /// unleased. A GPU whose lock file cannot be opened or locked is skipped.
@@ -393,7 +386,7 @@ impl LeaseDir {
                 break;
             }
             let path = self.lock_path(gpu);
-            let Ok(file) = open_shared(&path) else {
+            let Ok(file) = open_shared(&path, false) else {
                 continue;
             };
             if file.try_lock().is_ok() {
@@ -419,7 +412,7 @@ impl LeaseDir {
     /// Fails when the lock file cannot be written.
     pub fn rewrite(&self, _lock: &DirLock, gpu: &Gpu, lease: &Lease) -> io::Result<()> {
         let path = self.lock_path(gpu);
-        write_lease(&open_shared(&path)?, lease).map_err(at(&path))
+        write_lease(&open_shared(&path, false)?, lease).map_err(at(&path))
     }
 
     /// Wait up to `timeout` for `gpu`'s lock to be let go. Returns whether it

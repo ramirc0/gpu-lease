@@ -437,8 +437,116 @@ fn another_users_lease_is_shown_and_not_released() {
     drop(held);
 }
 
-fn audit_log(machine: &Machine) -> String {
-    fs::read_to_string(machine.leases().join("audit.log")).unwrap_or_default()
+/// The entries of the audit log, oldest first.
+fn audit_log(machine: &Machine) -> Vec<Value> {
+    let mut logs: Vec<PathBuf> = fs::read_dir(machine.leases())
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("audit-") && name.ends_with(".log")
+        })
+        .collect();
+    logs.sort();
+    logs.iter()
+        .flat_map(|path| {
+            let text = fs::read_to_string(path).unwrap();
+            let entries: Vec<Value> = text
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            entries
+        })
+        .collect()
+}
+
+/// The entries of `log` for `event`, such as `start`.
+fn events<'a>(log: &'a [Value], event: &str) -> Vec<&'a Value> {
+    log.iter().filter(|entry| entry["event"] == event).collect()
+}
+
+#[test]
+fn the_audit_log_follows_a_lease_from_start_through_renewal_to_release() {
+    let machine = Machine::new(3);
+
+    machine.run(&["acquire", "--hours", "1", "--note", "design"]);
+    machine.run(&["renew", "1", "--hours", "2"]);
+    let expires = machine.record(1)["expires_at"].as_f64().unwrap();
+    machine.run(&["release", "1"]);
+
+    let log = audit_log(&machine);
+    let kinds: Vec<&str> = log.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["start", "renew", "end"], "{log:?}");
+    for entry in &log {
+        assert_eq!(entry["user"], me(), "{entry}");
+        assert_eq!(
+            (&entry["gpu"], &entry["uuid"]),
+            (&json!(1), &json!("GPU-1"))
+        );
+        let time: jiff::Timestamp = entry["time"].as_str().unwrap().parse().unwrap();
+        assert!(
+            (time.as_second() - expires as i64 + 7200).abs() < 60,
+            "{entry}"
+        );
+    }
+    assert_eq!(log[0]["note"], "design");
+    assert_eq!(log[0]["job"], Value::Null);
+    assert_eq!(log[0]["overrides"], json!([]));
+    let first: jiff::Timestamp = log[0]["expires"].as_str().unwrap().parse().unwrap();
+    let renewed: jiff::Timestamp = log[1]["expires"].as_str().unwrap().parse().unwrap();
+    assert_eq!(renewed.as_second(), expires as i64);
+    assert!((renewed.as_second() - first.as_second() - 3600).abs() < 60);
+    assert_eq!(log[1]["by"], me());
+    assert_eq!(log[2]["cause"], "released");
+    assert_eq!(log[2]["by"], me());
+    assert!(log[2]["held_seconds"].as_u64().unwrap() < 60);
+}
+
+#[test]
+fn a_holder_logs_the_end_of_a_lease_whose_job_exits() {
+    let machine = Machine::new(3);
+
+    let out = machine.run(&["run", "--", "true"]);
+
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(eventually(
+        || !events(&audit_log(&machine), "end").is_empty()
+    ));
+    let log = audit_log(&machine);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0]["event"], "start");
+    assert_eq!(log[0]["cmd"], "true");
+    assert!(log[0]["job"].as_u64().is_some());
+    assert_eq!(log[0]["expires"], Value::Null);
+    assert_eq!(log[1]["cause"], "job_exited");
+    assert_eq!(log[1]["by"], Value::Null);
+    assert_eq!((&log[1]["user"], &log[1]["gpu"]), (&json!(me()), &json!(1)));
+    assert_eq!(log[1]["uuid"], "GPU-1");
+}
+
+#[test]
+fn a_holder_logs_the_end_of_a_lease_that_expires() {
+    let machine = Machine::new(3);
+
+    machine.run(&["acquire", "--hours", "0.0003"]);
+
+    assert!(eventually(
+        || !events(&audit_log(&machine), "end").is_empty()
+    ));
+    let log = audit_log(&machine);
+    assert_eq!(events(&log, "end")[0]["cause"], "expired");
+    assert_eq!(log.len(), 2, "{log:?}");
+}
+
+#[test]
+fn a_claim_that_falls_short_logs_nothing() {
+    let machine = Machine::new(2);
+
+    let out = machine.run(&["acquire", "-n", "2"]);
+
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(audit_log(&machine), Vec::<Value>::new());
 }
 
 #[test]
@@ -463,11 +571,20 @@ fn a_claim_keeps_a_gpu_for_its_owner_until_unclaimed() {
     assert!(stderr(&unclaim).contains("GPU 1: no longer claimed for root"));
     assert_eq!(after, "free");
     let log = audit_log(&machine);
-    assert!(
-        log.contains(&format!("{} claim GPUs 1 for root", me())),
-        "{log}"
+    let claim = events(&log, "claim")[0];
+    let unclaim = events(&log, "unclaim")[0];
+    assert_eq!(
+        (&claim["user"], &claim["owner"]),
+        (&json!(me()), &json!("root"))
     );
-    assert!(log.contains(&format!("{} unclaim GPUs 1", me())), "{log}");
+    assert_eq!(
+        (&claim["gpu"], &claim["uuid"]),
+        (&json!(1), &json!("GPU-1"))
+    );
+    assert_eq!(
+        (&unclaim["user"], &unclaim["gpu"]),
+        (&json!(me()), &json!(1))
+    );
 }
 
 #[test]
@@ -494,10 +611,10 @@ fn ignoring_claims_takes_a_claimed_gpu_and_logs_why() {
         json!([{"kind": "claim", "owner": "root", "reason": "deadline"}])
     );
     let log = audit_log(&machine);
-    assert!(
-        log.contains("took GPU 1, overriding root's claim: deadline"),
-        "{log}"
-    );
+    let starts = events(&log, "start");
+    assert_eq!(starts.len(), 1, "{log:?}");
+    assert_eq!(starts[0]["gpu"], 1);
+    assert_eq!(starts[0]["overrides"], lease["overrides"]);
 }
 
 #[test]
@@ -515,8 +632,12 @@ fn reservations_change_the_pool_for_everyone() {
     assert_eq!(reserved["state"], "reserved");
     assert_eq!(reserved["reserved"], "maintenance");
     let log = audit_log(&machine);
-    assert!(log.contains("reserve GPUs 1: maintenance"), "{log}");
-    assert!(log.contains("unreserve GPUs 0"), "{log}");
+    let reserve = events(&log, "reserve")[0];
+    assert_eq!(
+        (&reserve["gpu"], &reserve["note"]),
+        (&json!(1), &json!("maintenance"))
+    );
+    assert_eq!(events(&log, "unreserve")[0]["gpu"], 0);
 }
 
 #[test]
@@ -530,7 +651,7 @@ fn policy_changes_refuse_unknown_users_and_gpus() {
     assert!(stderr(&user).contains("no user is named no-such-user-here"));
     assert_eq!(gpu.status.code(), Some(1));
     assert!(stderr(&gpu).contains("this machine has no GPU 9"));
-    assert_eq!(audit_log(&machine), "");
+    assert_eq!(audit_log(&machine), Vec::<Value>::new());
 }
 
 #[test]
@@ -636,14 +757,16 @@ fn taking_a_reserved_gpu_is_logged_with_or_without_a_reason() {
         ("0\n", "0\n")
     );
     let log = audit_log(&machine);
-    let taken: Vec<&str> = log
-        .lines()
-        .filter(|line| line.contains("took GPU 0"))
+    let reasons: Vec<&Value> = events(&log, "start")
+        .iter()
+        .map(|start| {
+            assert_eq!(start["gpu"], 0);
+            assert_eq!(start["overrides"][0]["kind"], "reservation");
+            assert_eq!(start["overrides"][0]["note"], "kept free");
+            &start["overrides"][0]["reason"]
+        })
         .collect();
-    assert_eq!(taken.len(), 3, "{log}");
-    assert!(taken[0].ends_with("overriding the reservation \"kept free\": debug"));
-    assert!(taken[1].ends_with("overriding the reservation \"kept free\""));
-    assert!(taken[2].ends_with("overriding the reservation \"kept free\""));
+    assert_eq!(reasons, [&json!("debug"), &Value::Null, &Value::Null]);
 }
 
 #[test]

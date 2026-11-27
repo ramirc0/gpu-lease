@@ -10,10 +10,11 @@ use std::time::Duration;
 use clap::Args;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::signal::{Signal, kill};
-use nix::unistd::{Pid, setsid};
+use nix::unistd::{Pid, Uid, setsid};
 
+use crate::audit::{self, Cause, Event};
 use crate::lease::{Locked, now, read};
-use crate::process::Process;
+use crate::process::{Process, user_name};
 
 /// Arguments of the hidden `__hold` command, which [`spawn`] passes.
 #[derive(Args)]
@@ -21,6 +22,14 @@ pub struct HoldArgs {
     /// The GPU's lock file, where the holder rereads its expiry.
     #[arg(long)]
     lease: PathBuf,
+
+    /// The GPU's index, for the audit log.
+    #[arg(long)]
+    gpu: u32,
+
+    /// The GPU's UUID, for the audit log.
+    #[arg(long)]
+    uuid: String,
 
     /// End the lease when this process exits.
     #[arg(long)]
@@ -42,7 +51,8 @@ pub struct HoldArgs {
 /// process closes its copy. Every other descriptor stays close-on-exec, so
 /// each GPU of a lease has its own holder and can be released alone. The
 /// holder keeps the lock until `job` exits, the lease expires, or it receives
-/// SIGTERM.
+/// SIGTERM. It logs the first two ends to the audit log. SIGTERM kills it
+/// before it could, so whoever sends that logs the release.
 ///
 /// # Errors
 ///
@@ -53,7 +63,7 @@ pub fn spawn(
     expires_at: Option<f64>,
 ) -> io::Result<Process> {
     fcntl(locked.file(), FcntlArg::F_SETFD(FdFlag::empty()))?;
-    let started = start(locked.path(), job, expires_at);
+    let started = start(locked, job, expires_at);
     fcntl(locked.file(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
     started
 }
@@ -82,9 +92,14 @@ fn this_program() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
 }
 
-fn start(lock: &Path, job: Option<Process>, expires_at: Option<f64>) -> io::Result<Process> {
+fn start(locked: &Locked, job: Option<Process>, expires_at: Option<f64>) -> io::Result<Process> {
     let mut holder = Command::new(this_program());
-    holder.args(["__hold", "--lease"]).arg(lock);
+    holder.args(["__hold", "--lease"]).arg(locked.path()).args([
+        "--gpu",
+        &locked.index.to_string(),
+        "--uuid",
+        &locked.uuid,
+    ]);
     if let Some(job) = job {
         holder.arg("--job").arg(job.to_string());
     }
@@ -129,33 +144,48 @@ pub fn hold(args: &HoldArgs) -> ! {
     {
         process::exit(1);
     }
+    let started = now();
     let mut expires_at = args.expires_at;
-    while !lease_ended(&args.lease, me, args.job, &mut expires_at) {
+    let cause = loop {
+        if let Some(cause) = ending(&args.lease, me, args.job, &mut expires_at) {
+            break cause;
+        }
         thread::sleep(Duration::from_secs(1));
+    };
+    if let Some(dir) = args.lease.parent() {
+        let end = Event::End {
+            cause,
+            by: None,
+            held_seconds: (now() - started) as u64,
+        };
+        let user = user_name(Uid::current().as_raw());
+        let _ = audit::record(dir, &user, args.gpu, &args.uuid, &end);
     }
     process::exit(0)
 }
 
-/// Whether the lease that `me` holds is over: its job exited, it expired, or
-/// its lock file names another holder, which means the claim that started
-/// `me` never finished. A record that cannot be read keeps the last expiry
-/// seen, since a renewal may be rewriting it.
-fn lease_ended(
+/// Why the lease that `me` holds is over, if it is: its job exited, it
+/// expired, or its lock file names another holder, which means the claim that
+/// started `me` never finished. A record that cannot be read keeps the last
+/// expiry seen, since a renewal may be rewriting it.
+fn ending(
     path: &Path,
     me: Process,
     job: Option<Process>,
     expires_at: &mut Option<f64>,
-) -> bool {
+) -> Option<Cause> {
     if job.is_some_and(|job| !job.is_alive()) {
-        return true;
+        return Some(Cause::JobExited);
     }
     if let Some(lease) = read(path) {
         if lease.holder.is_some_and(|holder| holder != me) {
-            return true;
+            return Some(Cause::Replaced);
         }
         *expires_at = lease.expires_at;
     }
-    expires_at.is_some_and(|at| now() > at)
+    expires_at
+        .is_some_and(|at| now() > at)
+        .then_some(Cause::Expired)
 }
 
 #[cfg(test)]
@@ -204,8 +234,11 @@ mod tests {
         let me = Process::current();
         let path = written(&tmp, &lease(Some(me), None));
 
-        assert!(!lease_ended(&path, me, Some(me), &mut None));
-        assert!(lease_ended(&path, me, Some(exited()), &mut None));
+        assert_eq!(ending(&path, me, Some(me), &mut None), None);
+        assert_eq!(
+            ending(&path, me, Some(exited()), &mut None),
+            Some(Cause::JobExited)
+        );
     }
 
     #[test]
@@ -214,13 +247,17 @@ mod tests {
         let me = Process::current();
         let renewed = written(&tmp, &lease(Some(me), Some(now() + 60.0)));
         let mut stale = Some(now() - 1.0);
-        assert!(
-            !lease_ended(&renewed, me, None, &mut stale),
+        assert_eq!(
+            ending(&renewed, me, None, &mut stale),
+            None,
             "the file wins"
         );
 
         let expired = written(&tmp, &lease(Some(me), Some(now() - 1.0)));
-        assert!(lease_ended(&expired, me, None, &mut Some(now() + 60.0)));
+        assert_eq!(
+            ending(&expired, me, None, &mut Some(now() + 60.0)),
+            Some(Cause::Expired)
+        );
     }
 
     #[test]
@@ -230,9 +267,12 @@ mod tests {
         let path = tmp.path().join("GPU-1.lock");
         fs::write(&path, "{\"user\": \"tes").unwrap();
 
-        assert!(!lease_ended(&path, me, None, &mut Some(now() + 60.0)));
-        assert!(lease_ended(&path, me, None, &mut Some(now() - 1.0)));
-        assert!(!lease_ended(&path, me, None, &mut None));
+        assert_eq!(ending(&path, me, None, &mut Some(now() + 60.0)), None);
+        assert_eq!(
+            ending(&path, me, None, &mut Some(now() - 1.0)),
+            Some(Cause::Expired)
+        );
+        assert_eq!(ending(&path, me, None, &mut None), None);
     }
 
     #[test]
@@ -244,9 +284,9 @@ mod tests {
             ..me
         };
         let starting = written(&tmp, &lease(None, None));
-        assert!(!lease_ended(&starting, me, None, &mut None));
+        assert_eq!(ending(&starting, me, None, &mut None), None);
 
         let taken = written(&tmp, &lease(Some(other), None));
-        assert!(lease_ended(&taken, me, None, &mut None));
+        assert_eq!(ending(&taken, me, None, &mut None), Some(Cause::Replaced));
     }
 }
