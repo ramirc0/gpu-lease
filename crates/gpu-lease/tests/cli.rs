@@ -64,7 +64,12 @@ impl Machine {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(BIN);
+        self.command_of(BIN.as_ref(), args)
+    }
+
+    /// `args` run with `program`, a build of `gpu-lease`.
+    fn command_of(&self, program: &std::path::Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .env("GPU_LEASE_DIR", self.leases())
             .env("GPU_LEASE_FAKE_GPUS", self.tmp.path().join("gpus.json"))
@@ -662,4 +667,28 @@ fn a_gpu_with_an_unusable_lock_file_is_shown_and_skipped() {
     assert!(table.status.success(), "{}", stderr(&table));
     assert!(stdout(&table).contains("unusable"), "{}", stdout(&table));
     assert_eq!(stdout(&taken), "2\n", "{}", stderr(&taken));
+}
+
+#[test]
+fn a_waiting_caller_still_starts_holders_after_its_binary_is_replaced() {
+    let machine = Machine::new(2);
+    machine.run(&["acquire", "--hours", "0.01"]);
+    let program = machine.tmp.path().join("gpu-lease");
+    fs::copy(BIN, &program).unwrap();
+    let waiter = machine
+        .command_of(&program, &["acquire", "--hours", "0.01", "--wait", "20"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    thread::sleep(Duration::from_millis(1000));
+    let upgrade = machine.tmp.path().join("gpu-lease.new");
+    fs::copy(BIN, &upgrade).unwrap();
+    fs::rename(&upgrade, &program).unwrap();
+    machine.run(&["release", "1"]);
+    let out = waiter.wait_with_output().unwrap();
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(stdout(&out), "1\n", "{}", stderr(&out));
 }

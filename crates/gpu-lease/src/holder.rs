@@ -72,8 +72,18 @@ pub fn stop(holder: Process) -> nix::Result<()> {
     kill(Pid::from_raw(pid), Signal::SIGTERM)
 }
 
+/// This program's file, for starting holders. Once an upgrade replaces the
+/// file, `/proc/self/exe` still reaches the version that is running, so a
+/// caller and its holders never mix versions.
+fn this_program() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| PathBuf::from("/proc/self/exe"))
+}
+
 fn start(lock: &Path, job: Option<Process>, expires_at: Option<f64>) -> io::Result<Process> {
-    let mut holder = Command::new(env::current_exe()?);
+    let mut holder = Command::new(this_program());
     holder.args(["__hold", "--lease"]).arg(lock);
     if let Some(job) = job {
         holder.arg("--job").arg(job.to_string());
@@ -100,14 +110,12 @@ pub fn hold(args: &HoldArgs) -> ! {
     if !args.detached {
         // A second start puts the holder outside the caller's process tree,
         // so it is never a child of the job that `run` becomes.
-        let detached = env::current_exe().and_then(|exe| {
-            Command::new(exe)
-                .args(env::args_os().skip(1))
-                .arg("--detached")
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-        });
+        let detached = Command::new(this_program())
+            .args(env::args_os().skip(1))
+            .arg("--detached")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
         process::exit(i32::from(detached.is_err()));
     }
 

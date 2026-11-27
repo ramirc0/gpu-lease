@@ -24,6 +24,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The default reservation of GPU 0. A machine without a `policy.json` reserves nothing, and `gpu-lease reserve 0` brings it back.
 - `GPU_LEASE_DIR` at run time, outside debug builds, and the search for `/var/lib/gpu-lease`.
 
+### Fixed
+
+- A caller that waits across an upgrade of `gpu-lease` still starts its holders. Before, it failed just after winning its GPUs.
+
 ### Security
 
 - `gpu-lease` no longer follows symbolic links in the lease directory, so a link planted there cannot make another user's `gpu-lease` change the file it points to.
