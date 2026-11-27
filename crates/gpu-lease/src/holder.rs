@@ -170,6 +170,7 @@ mod tests {
             cmd: None,
             acquired_at: now(),
             expires_at,
+            overrode: None,
         }
     }
 

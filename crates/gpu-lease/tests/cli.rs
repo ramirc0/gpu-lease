@@ -401,3 +401,99 @@ fn another_users_lease_is_shown_and_not_released() {
     assert!(stderr(&release).contains("GPU 1: held by someone, not released"));
     drop(held);
 }
+
+fn audit_log(machine: &Machine) -> String {
+    fs::read_to_string(machine.leases().join("audit.log")).unwrap_or_default()
+}
+
+#[test]
+fn a_claim_keeps_a_gpu_for_its_owner_until_unclaimed() {
+    let machine = Machine::new(3);
+
+    let claim = machine.run(&["claim", "1", "--for", "root"]);
+    let taken = stdout(&machine.run(&["acquire", "--hours", "0.01"]));
+    let gpu = machine.gpu(1);
+    let unclaim = machine.run(&["unclaim", "1"]);
+    let after = machine.state(1);
+    machine.run(&["release", "--all"]);
+
+    assert!(
+        stderr(&claim).contains("GPU 1: claimed for root"),
+        "{}",
+        stderr(&claim)
+    );
+    assert_eq!(taken, "2\n");
+    assert_eq!(gpu["state"], "claimed");
+    assert_eq!(gpu["claimed_by"], "root");
+    assert!(stderr(&unclaim).contains("GPU 1: no longer claimed for root"));
+    assert_eq!(after, "free");
+    let log = audit_log(&machine);
+    assert!(
+        log.contains(&format!("{} claim GPUs 1 for root", me())),
+        "{log}"
+    );
+    assert!(log.contains(&format!("{} unclaim GPUs 1", me())), "{log}");
+}
+
+#[test]
+fn ignoring_claims_takes_a_claimed_gpu_and_logs_why() {
+    let machine = Machine::new(2);
+    machine.run(&["claim", "1", "--for", "root"]);
+
+    let refused = machine.run(&["acquire"]);
+    let taken = machine.run(&[
+        "acquire",
+        "--hours",
+        "0.01",
+        "--ignore-claims",
+        "--reason",
+        "deadline",
+    ]);
+    let lease = machine.gpu(1)["lease"].clone();
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(stdout(&taken), "1\n", "{}", stderr(&taken));
+    assert_eq!(
+        lease["overrode"],
+        json!({"owner": "root", "reason": "deadline"})
+    );
+    let log = audit_log(&machine);
+    assert!(
+        log.contains("took GPU 1 from root's claim: deadline"),
+        "{log}"
+    );
+}
+
+#[test]
+fn reservations_change_the_pool_for_everyone() {
+    let machine = Machine::new(3);
+
+    machine.run(&["reserve", "1", "--note", "maintenance"]);
+    let first = stdout(&machine.run(&["acquire", "--hours", "0.01"]));
+    let reserved = machine.gpu(1);
+    machine.run(&["unreserve", "0"]);
+    let second = stdout(&machine.run(&["acquire", "--hours", "0.01"]));
+    machine.run(&["release", "--all"]);
+
+    assert_eq!((first.as_str(), second.as_str()), ("2\n", "0\n"));
+    assert_eq!(reserved["state"], "reserved");
+    assert_eq!(reserved["reserved"], "maintenance");
+    let log = audit_log(&machine);
+    assert!(log.contains("reserve GPUs 1: maintenance"), "{log}");
+    assert!(log.contains("unreserve GPUs 0"), "{log}");
+}
+
+#[test]
+fn policy_changes_refuse_unknown_users_and_gpus() {
+    let machine = Machine::new(2);
+
+    let user = machine.run(&["claim", "1", "--for", "no-such-user-here"]);
+    let gpu = machine.run(&["reserve", "9"]);
+
+    assert_eq!(user.status.code(), Some(1));
+    assert!(stderr(&user).contains("no user is named no-such-user-here"));
+    assert_eq!(gpu.status.code(), Some(1));
+    assert!(stderr(&gpu).contains("this machine has no GPU 9"));
+    assert_eq!(audit_log(&machine), "");
+}

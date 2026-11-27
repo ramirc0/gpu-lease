@@ -3,6 +3,7 @@
 mod gpu;
 mod holder;
 mod lease;
+mod policy;
 mod process;
 mod status;
 
@@ -20,7 +21,8 @@ use nix::unistd::{Uid, User, gethostname};
 
 use gpu::Gpu;
 use holder::HoldArgs;
-use lease::{DirLock, Lease, LeaseDir, Locked, State, Want, now};
+use lease::{DirLock, Lease, LeaseDir, Locked, Override, State, Want, now};
+use policy::{GpuList, Policy};
 use process::{Process, lineage};
 
 /// Claim GPUs atomically so concurrent jobs do not collide.
@@ -30,10 +32,15 @@ use process::{Process, lineage};
 /// tool does the check and the claim inside one lock, so only one caller can
 /// win a given GPU.
 ///
-/// A GPU is available when it is not reserved (GPU 0 by default, see
-/// GPU_LEASE_RESERVED), no lease holds it, and the NVIDIA driver reports no
-/// compute process on it. The last test catches jobs started without this
-/// tool. Free memory is never the test.
+/// A GPU is available when no lease holds it, the NVIDIA driver reports no
+/// compute process on it, and the shared policy leaves it to you. The
+/// process test catches jobs started without this tool. Free memory is never
+/// the test.
+///
+/// The policy reserves GPUs for everyone (GPU 0 by default) and claims GPUs
+/// for one user. `reserve` and `claim` change it, and every change goes to
+/// the audit log in the lease directory. GPU_LEASE_RESERVED overrides the
+/// reservations for one caller.
 ///
 /// Every user on a machine shares one lease directory: GPU_LEASE_DIR if set,
 /// else /var/lib/gpu-lease if it exists, else /scratch/gpu-lease, created on
@@ -135,6 +142,39 @@ enum Action {
         cmd: Vec<String>,
     },
 
+    /// Keep GPUs for one user. Others skip them unless they pass
+    /// --ignore-claims.
+    Claim {
+        /// GPUs, e.g. `4` or `4-7`.
+        gpus: GpuList,
+
+        /// The user to keep them for. Defaults to you.
+        #[arg(long = "for", value_name = "USER")]
+        user: Option<String>,
+    },
+
+    /// Remove the claims on GPUs, whoever made them.
+    Unclaim {
+        /// GPUs, e.g. `4` or `4-7`.
+        gpus: GpuList,
+    },
+
+    /// Keep GPUs out of every user's pool, as for maintenance.
+    Reserve {
+        /// GPUs, e.g. `0` or `0,7`.
+        gpus: GpuList,
+
+        /// Why. Shown in status.
+        #[arg(long)]
+        note: Option<String>,
+    },
+
+    /// Return reserved GPUs to the pool.
+    Unreserve {
+        /// GPUs, e.g. `0` or `0,7`.
+        gpus: GpuList,
+    },
+
     /// Hold a lease's locks. Started by `acquire` and `run`.
     #[command(name = "__hold", hide = true)]
     Hold(HoldArgs),
@@ -165,6 +205,15 @@ struct Count {
     /// Also lease reserved GPUs. Only with the user's explicit say-so.
     #[arg(long)]
     allow_reserved: bool,
+
+    /// Also take GPUs that other users claimed. Needs --reason, which goes to
+    /// the audit log.
+    #[arg(long, requires = "reason")]
+    ignore_claims: bool,
+
+    /// Why --ignore-claims is needed.
+    #[arg(long, requires = "ignore_claims")]
+    reason: Option<String>,
 }
 
 impl Count {
@@ -173,14 +222,6 @@ impl Count {
             _ if self.all => Want::All,
             Some(n) => Want::UpTo(n),
             None => Want::Exactly(self.n),
-        }
-    }
-
-    fn reserved(&self) -> HashSet<u32> {
-        if self.allow_reserved {
-            HashSet::new()
-        } else {
-            reserved()
         }
     }
 }
@@ -218,18 +259,22 @@ fn fail(msg: impl Display) -> ! {
     exit(1)
 }
 
-/// GPUs that are never leased without --allow-reserved.
-fn reserved() -> HashSet<u32> {
-    std::env::var("GPU_LEASE_RESERVED")
-        .unwrap_or_else(|_| "0".into())
-        .split(',')
-        .map(str::trim)
-        .filter(|x| !x.is_empty())
-        .map(|x| {
-            x.parse()
-                .unwrap_or_else(|_| fail(format!("bad GPU_LEASE_RESERVED entry {x:?}")))
-        })
-        .collect()
+/// The lease directory's policy, with its reservations replaced by
+/// GPU_LEASE_RESERVED when that is set.
+fn policy(dir: &LeaseDir, lock: &DirLock) -> Policy {
+    let mut policy = dir.policy(lock).unwrap_or_else(|e| fail(e));
+    if let Ok(list) = std::env::var("GPU_LEASE_RESERVED") {
+        policy.reserved = list
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(|x| match x.parse() {
+                Ok(gpu) => (gpu, "GPU_LEASE_RESERVED".to_string()),
+                Err(_) => fail(format!("bad GPU_LEASE_RESERVED entry {x:?}")),
+            })
+            .collect();
+    }
+    policy
 }
 
 fn caller() -> Caller {
@@ -287,34 +332,48 @@ fn colors(stream: &impl IsTerminal) -> bool {
     stream.is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
-fn current_state(dir: &LeaseDir, gpus: &[Gpu], reserved: &HashSet<u32>) -> State {
+/// The policy and what each GPU is doing, read under the directory's lock.
+fn snapshot(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu]) -> (Policy, State) {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
-    dir.state(&lock, gpus, reserved).unwrap_or_else(|e| fail(e))
+    let policy = policy(dir, &lock);
+    let state = dir
+        .state(&lock, gpus, &policy, &caller.user)
+        .unwrap_or_else(|e| fail(e));
+    (policy, state)
 }
 
 /// Print the status table to stderr, where `acquire` and `run` report.
-fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], state: &State) {
+fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], policy: &Policy, state: &State) {
     let color = colors(&io::stderr());
-    eprint!("{}", status::table(caller, dir.path(), gpus, state, color));
+    eprint!(
+        "{}",
+        status::table(caller, dir.path(), gpus, policy, state, color)
+    );
 }
 
 /// Claim GPUs and start the process that holds them, or exit 1 having
 /// claimed none.
 fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Terms) -> Vec<u32> {
-    let reserved = count.reserved();
-    let candidates: Vec<&Gpu> = gpus
-        .iter()
-        .filter(|gpu| !reserved.contains(&gpu.index) && gpu.processes.is_empty())
-        .collect();
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
+    let policy = policy(dir, &lock);
+    let open = |gpu: &&Gpu| {
+        let barrier = policy.barrier(
+            gpu.index,
+            &caller.user,
+            count.allow_reserved,
+            count.ignore_claims,
+        );
+        gpu.processes.is_empty() && barrier.is_none()
+    };
+    let candidates: Vec<&Gpu> = gpus.iter().filter(open).collect();
     let claim = dir
         .claim(&lock, &candidates, count.want())
         .unwrap_or_else(|e| fail(e));
     let Some(claim) = claim else {
         let state = dir
-            .state(&lock, gpus, &reserved)
+            .state(&lock, gpus, &policy, &caller.user)
             .unwrap_or_else(|e| fail(e));
-        report(dir, caller, gpus, &state);
+        report(dir, caller, gpus, &policy, &state);
         let wanted = match count.want() {
             Want::Exactly(n) => n.to_string(),
             Want::UpTo(_) | Want::All => "any".to_string(),
@@ -328,6 +387,22 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
     let acquired_at = now();
     let mut holders = Vec::new();
     for locked in &claim {
+        let overrode = policy
+            .claims
+            .get(&locked.index)
+            .filter(|owner| **owner != caller.user)
+            .map(|owner| Override {
+                owner: owner.clone(),
+                reason: count.reason.clone().unwrap_or_default(),
+            });
+        if let Some(taken) = &overrode {
+            let entry = format!(
+                "took GPU {} from {}'s claim: {}",
+                locked.index, taken.owner, taken.reason
+            );
+            dir.audit(&lock, &caller.user, &entry)
+                .unwrap_or_else(|e| fail(e));
+        }
         let lease = Lease {
             user: caller.user.clone(),
             uid: caller.uid,
@@ -338,6 +413,7 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
             cmd: terms.cmd.clone(),
             acquired_at,
             expires_at: terms.expires_at,
+            overrode,
         };
         match start_holder(locked, lease) {
             Ok(holder) => holders.push(holder),
@@ -366,16 +442,85 @@ fn start_holder(locked: &Locked, mut lease: Lease) -> io::Result<Process> {
 
 fn status(dir: &LeaseDir, caller: &Caller, json: bool) {
     let gpus = gpus();
-    let state = current_state(dir, &gpus, &reserved());
+    let (policy, state) = snapshot(dir, caller, &gpus);
     if json {
-        println!("{:#}", status::json(caller, dir.path(), &gpus, &state));
+        let report = status::json(caller, dir.path(), &gpus, &policy, &state);
+        println!("{report:#}");
     } else {
         let color = colors(&io::stdout());
-        print!(
-            "{}",
-            status::table(caller, dir.path(), &gpus, &state, color)
-        );
+        let table = status::table(caller, dir.path(), &gpus, &policy, &state, color);
+        print!("{table}");
     }
+}
+
+/// Change the policy on each GPU in `list` with `change`, which says what it
+/// did, then log `entry` to the audit log.
+fn change_policy(
+    dir: &LeaseDir,
+    caller: &Caller,
+    list: &GpuList,
+    entry: &str,
+    change: impl Fn(&mut Policy, u32) -> String,
+) {
+    let known = gpus();
+    if let Some(gpu) = list
+        .0
+        .iter()
+        .find(|&&gpu| !known.iter().any(|k| k.index == gpu))
+    {
+        fail(format!("this machine has no GPU {gpu}"));
+    }
+    let lock = dir.lock().unwrap_or_else(|e| fail(e));
+    let mut policy = dir.policy(&lock).unwrap_or_else(|e| fail(e));
+    for &gpu in &list.0 {
+        eprintln!("GPU {gpu}: {}", change(&mut policy, gpu));
+    }
+    dir.set_policy(&lock, &policy).unwrap_or_else(|e| fail(e));
+    dir.audit(&lock, &caller.user, entry)
+        .unwrap_or_else(|e| fail(e));
+}
+
+fn claim(dir: &LeaseDir, caller: &Caller, list: &GpuList, user: Option<String>) {
+    let user = user.unwrap_or_else(|| caller.user.clone());
+    if !matches!(User::from_name(&user), Ok(Some(_))) {
+        fail(format!("no user is named {user}"));
+    }
+    let entry = format!("claim GPUs {} for {user}", join_ids(&list.0));
+    change_policy(dir, caller, list, &entry, |policy, gpu| {
+        match policy.claims.insert(gpu, user.clone()) {
+            Some(old) if old != user => format!("claimed for {user}, was {old}'s"),
+            _ => format!("claimed for {user}"),
+        }
+    });
+}
+
+fn unclaim(dir: &LeaseDir, caller: &Caller, list: &GpuList) {
+    let entry = format!("unclaim GPUs {}", join_ids(&list.0));
+    change_policy(dir, caller, list, &entry, |policy, gpu| {
+        match policy.claims.remove(&gpu) {
+            Some(owner) => format!("no longer claimed for {owner}"),
+            None => "was not claimed".into(),
+        }
+    });
+}
+
+fn reserve(dir: &LeaseDir, caller: &Caller, list: &GpuList, note: Option<String>) {
+    let note = note.unwrap_or_else(|| format!("reserved by {}", caller.user));
+    let entry = format!("reserve GPUs {}: {note}", join_ids(&list.0));
+    change_policy(dir, caller, list, &entry, |policy, gpu| {
+        policy.reserved.insert(gpu, note.clone());
+        format!("reserved, {note}")
+    });
+}
+
+fn unreserve(dir: &LeaseDir, caller: &Caller, list: &GpuList) {
+    let entry = format!("unreserve GPUs {}", join_ids(&list.0));
+    change_policy(dir, caller, list, &entry, |policy, gpu| {
+        match policy.reserved.remove(&gpu) {
+            Some(_) => "no longer reserved".into(),
+            None => "was not reserved".into(),
+        }
+    });
 }
 
 fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Option<u32>) {
@@ -390,12 +535,8 @@ fn acquire(dir: &LeaseDir, caller: &Caller, count: &Count, hours: f64, pid: Opti
     };
     let gpus = gpus();
     let chosen = take(dir, caller, &gpus, count, terms);
-    report(
-        dir,
-        caller,
-        &gpus,
-        &current_state(dir, &gpus, &count.reserved()),
-    );
+    let (policy, state) = snapshot(dir, caller, &gpus);
+    report(dir, caller, &gpus, &policy, &state);
     println!("{}", join_ids(&chosen));
 }
 
@@ -583,12 +724,8 @@ fn run(dir: &LeaseDir, caller: &Caller, count: &Count, cmd: &[String]) {
     };
     let gpus = gpus();
     let chosen = take(dir, caller, &gpus, count, terms);
-    report(
-        dir,
-        caller,
-        &gpus,
-        &current_state(dir, &gpus, &count.reserved()),
-    );
+    let (policy, state) = snapshot(dir, caller, &gpus);
+    report(dir, caller, &gpus, &policy, &state);
     let ids = join_ids(&chosen);
     eprintln!("gpu-lease: holding {ids} for `{note}` (PID {})", me.pid);
 
@@ -609,6 +746,10 @@ fn main() {
         Action::Release { gpus, all } => release(&dir, &caller, gpus, all),
         Action::Renew { gpus, all, hours } => renew(&dir, &caller, gpus, all, hours),
         Action::Run { count, cmd } => run(&dir, &caller, &count, &cmd),
+        Action::Claim { gpus, user } => claim(&dir, &caller, &gpus, user),
+        Action::Unclaim { gpus } => unclaim(&dir, &caller, &gpus),
+        Action::Reserve { gpus, note } => reserve(&dir, &caller, &gpus, note),
+        Action::Unreserve { gpus } => unreserve(&dir, &caller, &gpus),
         Action::Hold(_) => unreachable!("handled above"),
     }
 }
@@ -678,6 +819,38 @@ mod tests {
         assert!(parse(&["release", "x"]).is_err());
         assert!(parse(&["release", "1", "--all"]).is_err());
         assert!(parse(&["release", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn ignoring_claims_needs_a_reason_and_a_reason_needs_it() {
+        assert!(parse(&["acquire", "--ignore-claims"]).is_err());
+        assert!(parse(&["run", "--reason", "x", "--", "true"]).is_err());
+        let Action::Acquire { count, .. } =
+            parse(&["acquire", "--ignore-claims", "--reason", "deadline"]).unwrap()
+        else {
+            panic!()
+        };
+        assert!(count.ignore_claims);
+        assert_eq!(count.reason.as_deref(), Some("deadline"));
+    }
+
+    #[test]
+    fn policy_commands_take_gpu_lists() {
+        let Action::Claim { gpus, user } = parse(&["claim", "4-5", "--for", "alice"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (gpus, user.as_deref()),
+            (GpuList(vec![4, 5]), Some("alice"))
+        );
+        let Action::Reserve { gpus, note } = parse(&["reserve", "0,7", "--note", "fan"]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((gpus, note.as_deref()), (GpuList(vec![0, 7]), Some("fan")));
+        assert!(parse(&["unclaim", "x"]).is_err());
+        assert!(parse(&["unreserve"]).is_err());
     }
 
     #[test]
@@ -753,6 +926,7 @@ mod tests {
             cmd: None,
             acquired_at: now(),
             expires_at: None,
+            overrode: None,
         }
     }
 

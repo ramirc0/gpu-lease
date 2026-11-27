@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::Caller;
 use crate::gpu::Gpu;
 use crate::lease::{self, GpuState, State, now};
+use crate::policy::Policy;
 use crate::process;
 
 /// The widest a command line of an unleased process gets in the table.
@@ -17,14 +18,15 @@ const COMMAND_WIDTH: usize = 60;
 pub fn name(state: &GpuState) -> &'static str {
     match state {
         GpuState::Leased(_) => "leased",
-        GpuState::Reserved => "reserved",
+        GpuState::Reserved(_) => "reserved",
         GpuState::Busy(_) => "busy",
+        GpuState::Claimed(_) => "claimed",
         GpuState::Free => "free",
     }
 }
 
-/// Every GPU, its lease and the processes on it, for scripts.
-pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], state: &State) -> Value {
+/// Every GPU, its lease, its policy and the processes on it, for scripts.
+pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], policy: &Policy, state: &State) -> Value {
     let gpus: Vec<Value> = gpus
         .iter()
         .map(|gpu| {
@@ -49,6 +51,8 @@ pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], state: &State) -> Value {
                 "utilization": gpu.utilization,
                 "state": name(doing),
                 "lease": lease,
+                "reserved": policy.reserved.get(&gpu.index),
+                "claimed_by": policy.claims.get(&gpu.index),
                 "processes": processes,
             })
         })
@@ -68,10 +72,17 @@ pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], state: &State) -> Value {
 /// Scripts written for the Python `gpu-lease` grep the footer with
 /// `^[0-9]+ free` and count rows that hold a lease's note, so a row keeps its
 /// note whole and the footer keeps its form and color.
-pub fn table(caller: &Caller, dir: &Path, gpus: &[Gpu], state: &State, color: bool) -> String {
+pub fn table(
+    caller: &Caller,
+    dir: &Path,
+    gpus: &[Gpu],
+    policy: &Policy,
+    state: &State,
+    color: bool,
+) -> String {
     let rows: Vec<Row> = gpus
         .iter()
-        .map(|gpu| row(caller, gpu, &state[&gpu.index]))
+        .map(|gpu| row(caller, gpu, policy, &state[&gpu.index]))
         .collect();
     let header = Row {
         cells: ["GPU", "STATE", "USER", "SINCE", "MEMORY", "UTIL"].map(String::from),
@@ -149,6 +160,7 @@ enum Paint {
     Cyan,
     Yellow,
     Red,
+    Magenta,
     Dim,
 }
 
@@ -160,13 +172,14 @@ impl Paint {
             Paint::Cyan => 36,
             Paint::Yellow => 33,
             Paint::Red => 31,
+            Paint::Magenta => 35,
             Paint::Dim => 2,
         };
         format!("\x1b[{code}m{text}\x1b[0m")
     }
 }
 
-fn row(caller: &Caller, gpu: &Gpu, doing: &GpuState) -> Row {
+fn row(caller: &Caller, gpu: &Gpu, policy: &Policy, doing: &GpuState) -> Row {
     let none = || "-".to_string();
     let (user, since, details, paint) = match doing {
         GpuState::Leased(Some(lease)) => {
@@ -185,12 +198,15 @@ fn row(caller: &Caller, gpu: &Gpu, doing: &GpuState) -> Row {
                 (None, Some(at)) => format!(" (expires in {})", span(at - now())),
                 (None, None) => String::new(),
             };
+            let overrode = lease.overrode.as_ref().map_or(String::new(), |taken| {
+                format!(" (took {}'s claim: {})", taken.owner, taken.reason)
+            });
             let mine = lease.uid == caller.uid && lease.host == caller.host;
             let paint = if mine { Paint::Cyan } else { Paint::Yellow };
             (
                 user,
                 span(now() - lease.acquired_at),
-                format!("{purpose}{ends}"),
+                format!("{purpose}{ends}{overrode}"),
                 paint,
             )
         }
@@ -211,8 +227,13 @@ fn row(caller: &Caller, gpu: &Gpu, doing: &GpuState) -> Row {
             }
             (owners.join(","), none(), details, Paint::Red)
         }
-        GpuState::Reserved => (none(), none(), String::new(), Paint::Dim),
-        GpuState::Free => (none(), none(), String::new(), Paint::Green),
+        GpuState::Reserved(note) => (none(), none(), note.clone(), Paint::Dim),
+        GpuState::Claimed(owner) => (owner.clone(), none(), String::new(), Paint::Magenta),
+        GpuState::Free => {
+            let mine = policy.claims.get(&gpu.index) == Some(&caller.user);
+            let details = if mine { "claimed for you" } else { "" };
+            (none(), none(), details.to_string(), Paint::Green)
+        }
     };
     let memory = gpu.memory.map_or_else(none, |memory| {
         let gib = |bytes: u64| bytes as f64 / f64::from(1 << 30);
@@ -259,7 +280,7 @@ mod tests {
 
     use super::*;
     use crate::gpu::Memory;
-    use crate::lease::Lease;
+    use crate::lease::{Lease, Override};
 
     fn caller() -> Caller {
         Caller {
@@ -296,16 +317,25 @@ mod tests {
             cmd: None,
             acquired_at: now() - 125.0,
             expires_at: Some(now() + 3700.0),
+            overrode: None,
         }
     }
 
     fn render(state: State, color: bool) -> String {
-        table(&caller(), Path::new("/leases"), &gpus(4), &state, color)
+        let policy = Policy::default();
+        table(
+            &caller(),
+            Path::new("/leases"),
+            &gpus(4),
+            &policy,
+            &state,
+            color,
+        )
     }
 
     fn mixed() -> State {
         State::from([
-            (0, GpuState::Reserved),
+            (0, GpuState::Reserved("maintenance".into())),
             (1, GpuState::Free),
             (
                 2,
@@ -343,7 +373,8 @@ mod tests {
         let note = format!("{} (my-project)", "x".repeat(200));
         let state = State::from([(0, GpuState::Leased(Some(lease(&note))))]);
 
-        let text = table(&caller(), Path::new("/l"), &gpus(1), &state, false);
+        let policy = Policy::default();
+        let text = table(&caller(), Path::new("/l"), &gpus(1), &policy, &state, false);
 
         assert_eq!(text.lines().filter(|line| line.contains(&note)).count(), 1);
     }
@@ -374,7 +405,8 @@ mod tests {
         list[0].processes = vec![child.id(), 1];
         let state = State::from([(0, GpuState::Busy(list[0].processes.clone()))]);
 
-        let text = table(&caller(), Path::new("/l"), &list, &state, false);
+        let policy = Policy::default();
+        let text = table(&caller(), Path::new("/l"), &list, &policy, &state, false);
         child.kill().unwrap();
         child.wait().unwrap();
 
@@ -386,6 +418,57 @@ mod tests {
             "{row}"
         );
         assert!(row.contains("…, +1 more"), "{row}");
+    }
+
+    #[test]
+    fn claims_show_whose_they_are() {
+        let policy = Policy {
+            reserved: BTreeMap::new(),
+            claims: BTreeMap::from([(0, "alice".into()), (1, "me".into())]),
+        };
+        let state = State::from([(0, GpuState::Claimed("alice".into())), (1, GpuState::Free)]);
+
+        let text = table(&caller(), Path::new("/l"), &gpus(2), &policy, &state, false);
+
+        let row = |gpu: char| text.lines().find(|line| line.starts_with(gpu)).unwrap();
+        assert!(
+            row('0').contains("claimed") && row('0').contains("alice"),
+            "{text}"
+        );
+        assert!(row('1').ends_with("claimed for you"), "{text}");
+        assert!(text.ends_with("1 free: 1\n"), "{text}");
+    }
+
+    #[test]
+    fn a_lease_that_took_a_claim_says_whose_and_why() {
+        let mut taken = lease("urgent run");
+        taken.overrode = Some(Override {
+            owner: "alice".into(),
+            reason: "deadline".into(),
+        });
+        let state = State::from([(0, GpuState::Leased(Some(taken)))]);
+
+        let text = table(
+            &caller(),
+            Path::new("/l"),
+            &gpus(1),
+            &Policy::default(),
+            &state,
+            false,
+        );
+
+        assert!(text.contains("(took alice's claim: deadline)"), "{text}");
+    }
+
+    #[test]
+    fn reservations_show_their_note() {
+        let text = render(mixed(), false);
+        let row = text.lines().find(|line| line.starts_with('0')).unwrap();
+
+        assert!(
+            row.contains("reserved") && row.ends_with("maintenance"),
+            "{row}"
+        );
     }
 
     #[test]

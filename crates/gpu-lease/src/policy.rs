@@ -1,0 +1,161 @@
+//! Reservations and claims: which GPUs each user may lease.
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+/// Which GPUs each user may lease. It lives in the lease directory as
+/// `policy.json`, so every user sees the same one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Policy {
+    /// GPUs kept out of every user's pool, with the reason.
+    #[serde(default)]
+    pub reserved: BTreeMap<u32, String>,
+    /// GPUs kept for one user each, by user name.
+    #[serde(default)]
+    pub claims: BTreeMap<u32, String>,
+}
+
+impl Default for Policy {
+    /// GPU 0 reserved, as the Python `gpu-lease` has it, and no claims.
+    fn default() -> Policy {
+        Policy {
+            reserved: BTreeMap::from([(0, "reserved by default".into())]),
+            claims: BTreeMap::new(),
+        }
+    }
+}
+
+/// Why a user may not lease a GPU.
+#[derive(Debug, PartialEq)]
+pub enum Barrier {
+    Reserved(String),
+    ClaimedBy(String),
+}
+
+impl Policy {
+    /// Why `user` may not lease GPU `gpu`, if they may not. `allow_reserved`
+    /// lifts reservations, and `ignore_claims` lifts other users' claims.
+    pub fn barrier(
+        &self,
+        gpu: u32,
+        user: &str,
+        allow_reserved: bool,
+        ignore_claims: bool,
+    ) -> Option<Barrier> {
+        if let Some(note) = self.reserved.get(&gpu)
+            && !allow_reserved
+        {
+            return Some(Barrier::Reserved(note.clone()));
+        }
+        match self.claims.get(&gpu) {
+            Some(owner) if owner != user && !ignore_claims => {
+                Some(Barrier::ClaimedBy(owner.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// GPU indices as a user writes them, such as `1,4-6`, kept in the order
+/// given and without repeats. A range may run down, as in `6-4`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuList(pub Vec<u32>);
+
+impl FromStr for GpuList {
+    type Err = String;
+
+    fn from_str(spec: &str) -> Result<Self, Self::Err> {
+        let index = |s: &str| {
+            s.trim()
+                .parse::<u32>()
+                .map_err(|_| format!("not a GPU index: {s:?}"))
+        };
+        let mut gpus = Vec::new();
+        for part in spec.split(',').filter(|part| !part.trim().is_empty()) {
+            let range: Vec<u32> = match part.split_once('-') {
+                Some((from, to)) => {
+                    let (from, to) = (index(from)?, index(to)?);
+                    if from <= to {
+                        (from..=to).collect()
+                    } else {
+                        (to..=from).rev().collect()
+                    }
+                }
+                None => vec![index(part)?],
+            };
+            for gpu in range {
+                if !gpus.contains(&gpu) {
+                    gpus.push(gpu);
+                }
+            }
+        }
+        if gpus.is_empty() {
+            return Err(format!("no GPU indices in {spec:?}"));
+        }
+        Ok(GpuList(gpus))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy() -> Policy {
+        Policy {
+            reserved: BTreeMap::from([(0, "maintenance".into())]),
+            claims: BTreeMap::from([(4, "alice".into())]),
+        }
+    }
+
+    #[test]
+    fn the_default_reserves_gpu_0_and_claims_nothing() {
+        let policy = Policy::default();
+        assert_eq!(policy.reserved.keys().collect::<Vec<_>>(), [&0]);
+        assert!(policy.claims.is_empty());
+    }
+
+    #[test]
+    fn a_reservation_bars_everyone_unless_lifted() {
+        let barred = Some(Barrier::Reserved("maintenance".into()));
+        assert_eq!(policy().barrier(0, "alice", false, false), barred);
+        assert_eq!(
+            policy().barrier(0, "alice", false, true),
+            barred,
+            "claims only"
+        );
+        assert_eq!(policy().barrier(0, "alice", true, false), None);
+    }
+
+    #[test]
+    fn a_claim_bars_everyone_but_its_owner_unless_ignored() {
+        assert_eq!(
+            policy().barrier(4, "bob", false, false),
+            Some(Barrier::ClaimedBy("alice".into()))
+        );
+        assert_eq!(policy().barrier(4, "alice", false, false), None);
+        assert_eq!(policy().barrier(4, "bob", false, true), None);
+        assert_eq!(policy().barrier(5, "bob", false, false), None);
+    }
+
+    #[test]
+    fn a_policy_file_may_leave_out_either_map() {
+        let policy: Policy = serde_json::from_str(r#"{"claims": {"3": "bob"}}"#).unwrap();
+        assert!(policy.reserved.is_empty());
+        assert_eq!(policy.claims[&3], "bob");
+    }
+
+    #[test]
+    fn gpu_lists_keep_order_and_drop_repeats() {
+        let parse = |s: &str| s.parse::<GpuList>().map(|list| list.0);
+        assert_eq!(parse("3"), Ok(vec![3]));
+        assert_eq!(parse("1,4-6"), Ok(vec![1, 4, 5, 6]));
+        assert_eq!(parse("7,6"), Ok(vec![7, 6]));
+        assert_eq!(parse("6-4,5,1"), Ok(vec![6, 5, 4, 1]));
+        assert_eq!(parse(" 2 , 2 "), Ok(vec![2]));
+        assert!(parse("x").is_err());
+        assert!(parse("1-").is_err());
+        assert!(parse(",").is_err());
+    }
+}

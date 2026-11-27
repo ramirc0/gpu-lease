@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::thread;
 
@@ -37,6 +38,7 @@ fn lease(note: &str) -> Lease {
         cmd: None,
         acquired_at: now(),
         expires_at: Some(now() + 60.0),
+        overrode: None,
     }
 }
 
@@ -48,12 +50,21 @@ fn claimed(dir: &LeaseDir, candidates: &[&Gpu], want: Want) -> Option<Vec<Locked
     dir.claim(&dir.lock().unwrap(), candidates, want).unwrap()
 }
 
+/// A policy that reserves `gpus` and claims nothing.
+fn reserving(gpus: &[u32]) -> Policy {
+    Policy {
+        reserved: gpus.iter().map(|&gpu| (gpu, "test".to_string())).collect(),
+        claims: BTreeMap::new(),
+    }
+}
+
 fn kinds(state: &State) -> Vec<&'static str> {
     state
         .values()
         .map(|gpu| match gpu {
             GpuState::Leased(_) => "leased",
-            GpuState::Reserved => "reserved",
+            GpuState::Reserved(_) => "reserved",
+            GpuState::Claimed(_) => "claimed",
             GpuState::Busy(_) => "busy",
             GpuState::Free => "free",
         })
@@ -170,7 +181,7 @@ fn state_ranks_leases_over_reservations_over_processes() {
     claim[0].record(&lease("training")).unwrap();
 
     let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &HashSet::from([0, 1]))
+        .state(&dir.lock().unwrap(), &gpus, &reserving(&[0, 1]), "me")
         .unwrap();
 
     assert_eq!(
@@ -192,7 +203,7 @@ fn a_lease_without_a_readable_record_is_still_a_lease() {
     let _claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
 
     let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &HashSet::new())
+        .state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me")
         .unwrap();
 
     assert_eq!(state[&0], GpuState::Leased(None));
@@ -208,7 +219,7 @@ fn a_record_left_by_an_ended_lease_does_not_make_a_lease() {
     drop(claim);
 
     let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &HashSet::new())
+        .state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me")
         .unwrap();
 
     assert_eq!(state[&0], GpuState::Free);
@@ -223,7 +234,7 @@ fn checking_a_gpu_does_not_hold_its_lock() {
 
     let lock = dir.lock().unwrap();
     assert!(!dir.is_leased(&lock, &gpus[0]).unwrap());
-    let _ = dir.state(&lock, &gpus, &HashSet::new()).unwrap();
+    let _ = dir.state(&lock, &gpus, &reserving(&[]), "me").unwrap();
     assert!(
         dir.claim(&lock, &all(&gpus), Want::Exactly(1))
             .unwrap()
@@ -279,5 +290,89 @@ fn rewrite_replaces_the_record_of_a_held_lock() {
     assert!(
         dir.is_leased(&lock, &gpus[0]).unwrap(),
         "the lock stays held"
+    );
+}
+
+#[test]
+fn another_users_claim_shows_on_an_otherwise_free_gpu() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let mut gpus = gpus(3);
+    gpus[1].processes = vec![999];
+    let policy = Policy {
+        reserved: BTreeMap::new(),
+        claims: BTreeMap::from([(0, "alice".into()), (1, "alice".into()), (2, "me".into())]),
+    };
+
+    let state = dir
+        .state(&dir.lock().unwrap(), &gpus, &policy, "me")
+        .unwrap();
+
+    assert_eq!(state[&0], GpuState::Claimed("alice".into()));
+    assert_eq!(
+        state[&1],
+        GpuState::Busy(vec![999]),
+        "processes outrank claims"
+    );
+    assert_eq!(state[&2], GpuState::Free, "your own claim is free to you");
+}
+
+#[test]
+fn a_directory_without_a_policy_file_has_the_default_policy() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+
+    assert_eq!(dir.policy(&dir.lock().unwrap()).unwrap(), Policy::default());
+}
+
+#[test]
+fn a_policy_reads_back_as_written_in_a_shared_file() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let policy = Policy {
+        reserved: BTreeMap::new(),
+        claims: BTreeMap::from([(4, "alice".into())]),
+    };
+    let lock = dir.lock().unwrap();
+
+    dir.set_policy(&lock, &Policy::default()).unwrap();
+    dir.set_policy(&lock, &policy).unwrap();
+
+    assert_eq!(dir.policy(&lock).unwrap(), policy);
+    assert_eq!(mode(&dir.path.join("policy.json")), 0o666);
+}
+
+#[test]
+fn an_unreadable_policy_is_an_error_not_a_default() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    fs::write(dir.path.join("policy.json"), "{\"claims\": ").unwrap();
+
+    let error = dir.policy(&dir.lock().unwrap()).unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(error.to_string().contains("policy.json"), "{error}");
+}
+
+#[test]
+fn the_audit_log_gains_one_stamped_line_per_entry() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let lock = dir.lock().unwrap();
+
+    dir.audit(&lock, "alice", "claim GPUs 4 for alice").unwrap();
+    dir.audit(&lock, "bob", "unclaim GPUs 4").unwrap();
+
+    let log = fs::read_to_string(dir.path.join("audit.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(
+        lines[0].ends_with("Z alice claim GPUs 4 for alice"),
+        "{log}"
+    );
+    assert!(lines[1].ends_with("Z bob unclaim GPUs 4"), "{log}");
+    assert!(
+        lines[0].starts_with("20") && lines[0].as_bytes()[10] == b'T',
+        "{log}"
     );
 }

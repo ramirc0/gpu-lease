@@ -3,9 +3,10 @@
 //! Each GPU has a lock file there, named by its UUID. A lease is an exclusive
 //! `flock` on that file, and the file records who holds it. The kernel drops
 //! the lock when its last holder exits, so a crash never leaves a stale lease.
-//! A lock on `.lock` serializes every check-and-claim.
+//! A lock on `.lock` serializes every check-and-claim. The directory also
+//! holds the shared `policy.json` and an `audit.log` of changes to it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileExt, PermissionsExt};
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::Gpu;
+use crate::policy::Policy;
 use crate::process::Process;
 
 /// Who holds a lease, for what, and until when. Every lock file of the lease
@@ -33,15 +35,27 @@ pub struct Lease {
     pub cmd: Option<String>,
     pub acquired_at: f64,
     pub expires_at: Option<f64>,
+    /// The claim this lease took the GPU from, if it overrode one.
+    #[serde(default)]
+    pub overrode: Option<Override>,
+}
+
+/// A claim that a lease overrode with `--ignore-claims`, and why.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Override {
+    pub owner: String,
+    pub reason: String,
 }
 
 /// What a GPU is doing. A lease whose record cannot be read is
-/// `Leased(None)`.
+/// `Leased(None)`. `Claimed` names the user who claimed a GPU that is
+/// otherwise free.
 #[derive(Debug, PartialEq)]
 pub enum GpuState {
     Leased(Option<Lease>),
-    Reserved,
+    Reserved(String),
     Busy(Vec<u32>),
+    Claimed(String),
     Free,
 }
 
@@ -197,8 +211,9 @@ impl LeaseDir {
         read(&self.lock_path(gpu))
     }
 
-    /// What each GPU in `gpus` is doing. A lease outranks a reservation, and
-    /// a reservation outranks compute processes.
+    /// What each GPU in `gpus` is doing, as `user` sees it. A lease outranks
+    /// a reservation, a reservation outranks compute processes, and those
+    /// outrank another user's claim.
     ///
     /// # Errors
     ///
@@ -207,22 +222,69 @@ impl LeaseDir {
         &self,
         lock: &DirLock,
         gpus: &[Gpu],
-        reserved: &HashSet<u32>,
+        policy: &Policy,
+        user: &str,
     ) -> io::Result<State> {
         let mut state = State::new();
         for gpu in gpus {
+            let claim = policy.claims.get(&gpu.index).filter(|owner| *owner != user);
             let doing = if self.is_leased(lock, gpu)? {
                 GpuState::Leased(self.lease(gpu))
-            } else if reserved.contains(&gpu.index) {
-                GpuState::Reserved
+            } else if let Some(note) = policy.reserved.get(&gpu.index) {
+                GpuState::Reserved(note.clone())
             } else if !gpu.processes.is_empty() {
                 GpuState::Busy(gpu.processes.clone())
+            } else if let Some(owner) = claim {
+                GpuState::Claimed(owner.clone())
             } else {
                 GpuState::Free
             };
             state.insert(gpu.index, doing);
         }
         Ok(state)
+    }
+
+    /// The policy in this directory, or the default when it has none.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the policy file cannot be read or parsed.
+    pub fn policy(&self, _lock: &DirLock) -> io::Result<Policy> {
+        let path = self.path.join("policy.json");
+        match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).map_err(|e| {
+                io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display()))
+            }),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Policy::default()),
+            Err(e) => Err(at(&path)(e)),
+        }
+    }
+
+    /// Replace the policy in this directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the policy file cannot be written.
+    pub fn set_policy(&self, _lock: &DirLock, policy: &Policy) -> io::Result<()> {
+        let path = self.path.join("policy.json");
+        let text = serde_json::to_string_pretty(policy)? + "\n";
+        let file = open_shared(&path)?;
+        file.set_len(0).map_err(at(&path))?;
+        file.write_all_at(text.as_bytes(), 0).map_err(at(&path))
+    }
+
+    /// Append `entry` to the audit log, after the time and `user`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the audit log cannot be written.
+    pub fn audit(&self, _lock: &DirLock, user: &str, entry: &str) -> io::Result<()> {
+        let path = self.path.join("audit.log");
+        let file = open_shared(&path)?;
+        let time = jiff::Timestamp::from_second(now() as i64).unwrap_or_default();
+        let line = format!("{time} {user} {entry}\n");
+        let end = file.metadata().map_err(at(&path))?.len();
+        file.write_all_at(line.as_bytes(), end).map_err(at(&path))
     }
 
     /// Lock the first unleased GPUs among `candidates`, in order, as many as

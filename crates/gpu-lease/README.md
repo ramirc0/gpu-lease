@@ -39,12 +39,15 @@ gpu-lease run -n 1 -- python3 train.py          # lease for the job's lifetime
 gpu-lease run -n 2 -- launcher {gpus}           # pass the physical indices
 GPUS=$(gpu-lease acquire -n 2 --note "design")  # lease without a process
 gpu-lease release 1,2                           # or: gpu-lease release --all
+gpu-lease claim 4-7 --for alice                 # keep GPUs for one user
+gpu-lease reserve 0 --note "maintenance"        # keep GPUs from everyone
 ```
 
 * `run` sets `CUDA_VISIBLE_DEVICES` to the leased GPUs, so torch sees them as `cuda:0..N-1`. With `{gpus}` in the command, it passes the physical indices and leaves `CUDA_VISIBLE_DEVICES` alone. Do not mix the two forms.
 * An `acquire` lease expires after 12 hours. `--hours H` changes that, and `--pid PID` ties the lease to a process instead. `gpu-lease renew 1,2 --hours H` moves the expiry of a lease you hold.
 * `--up-to N` claims as many free GPUs as it can, at most N. `--all` claims every free GPU.
-* `--allow-reserved` also leases reserved GPUs. `GPU_LEASE_RESERVED=0,1` changes which GPUs are reserved.
+* `--allow-reserved` also leases reserved GPUs. `GPU_LEASE_RESERVED=0,1` replaces the reservations for one caller.
+* `--ignore-claims --reason TEXT` takes GPUs that other users claimed. Every change to claims or reservations, and every override, goes to `audit.log` in the lease directory.
 
 ## Help
 
