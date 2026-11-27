@@ -4,8 +4,10 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::str::FromStr;
 
+use nix::unistd::{Uid, User};
 use serde::{Deserialize, Serialize};
 
 /// A process, told apart from later processes that reuse its PID by its start
@@ -74,6 +76,25 @@ impl FromStr for Process {
     }
 }
 
+/// The name of the user who runs process `pid`, or `None` when this machine
+/// shows no such process, as for one in another PID namespace.
+pub fn owner(pid: u32) -> Option<String> {
+    let uid = fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten();
+    Some(user.map_or_else(|| uid.to_string(), |user| user.name))
+}
+
+/// The command line of process `pid`, or `None` when it cannot be read.
+pub fn command(pid: u32) -> Option<String> {
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let words: Vec<String> = raw
+        .split(|&byte| byte == 0)
+        .filter(|word| !word.is_empty())
+        .map(|word| String::from_utf8_lossy(word).into_owned())
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 /// This process and its ancestors, so `release --all` from inside a job still
 /// frees the lease tied to that job.
 pub fn lineage() -> HashSet<u32> {
@@ -131,6 +152,21 @@ mod tests {
         assert_eq!(me.to_string().parse(), Ok(me));
         assert!("12".parse::<Process>().is_err());
         assert!("12:x".parse::<Process>().is_err());
+    }
+
+    #[test]
+    fn owner_and_command_describe_a_running_process() {
+        let mut child = Command::new("sleep").args(["5", "--"]).spawn().unwrap();
+        let me = User::from_uid(Uid::current()).unwrap().unwrap().name;
+
+        let who = owner(child.id());
+        let what = command(child.id());
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(who, Some(me));
+        assert_eq!(what.as_deref(), Some("sleep 5 --"));
+        assert_eq!(command(child.id()), None, "an exited process has none");
     }
 
     #[test]

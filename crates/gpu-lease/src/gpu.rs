@@ -2,7 +2,7 @@
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::error::NvmlError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// `NVML_DEVICE_MIG_ENABLE`, which `nvml-wrapper` does not re-export.
 const NVML_DEVICE_MIG_ENABLE: u32 = 1;
@@ -12,7 +12,23 @@ const NVML_DEVICE_MIG_ENABLE: u32 = 1;
 pub struct Gpu {
     pub index: u32,
     pub uuid: String,
+    #[serde(default)]
+    pub name: String,
+    /// `None` where the driver does not report memory, as on unified-memory
+    /// GPUs.
+    #[serde(default)]
+    pub memory: Option<Memory>,
+    /// Percent of the last sample period in which a kernel ran.
+    #[serde(default)]
+    pub utilization: Option<u32>,
     pub processes: Vec<u32>,
+}
+
+/// A GPU's memory, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Memory {
+    pub used: u64,
+    pub total: u64,
 }
 
 /// Every GPU, in index order.
@@ -49,6 +65,12 @@ pub fn gpus() -> Result<Vec<Gpu>, String> {
             Ok(Gpu {
                 index,
                 uuid: device.uuid().map_err(failed)?,
+                name: device.name().map_err(failed)?,
+                memory: device.memory_info().ok().map(|memory| Memory {
+                    used: memory.used,
+                    total: memory.total,
+                }),
+                utilization: device.utilization_rates().ok().map(|rates| rates.gpu),
                 processes: device
                     .running_compute_processes()
                     .map_err(failed)?

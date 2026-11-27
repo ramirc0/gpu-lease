@@ -34,6 +34,7 @@ sudo install -d -m 3770 -g GROUP /var/lib/gpu-lease   # open to one group
 
 ```sh
 gpu-lease status                                # what each GPU is doing
+gpu-lease status --json                         # the same, for scripts
 gpu-lease run -n 1 -- python3 train.py          # lease for the job's lifetime
 gpu-lease run -n 2 -- launcher {gpus}           # pass the physical indices
 GPUS=$(gpu-lease acquire -n 2 --note "design")  # lease without a process

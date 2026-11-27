@@ -14,6 +14,9 @@ fn gpus(n: u32) -> Vec<Gpu> {
         .map(|index| Gpu {
             index,
             uuid: format!("GPU-{index}"),
+            name: "Fake GPU".into(),
+            memory: None,
+            utilization: None,
             processes: Vec::new(),
         })
         .collect()

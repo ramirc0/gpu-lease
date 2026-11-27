@@ -150,6 +150,11 @@ impl LeaseDir {
         Ok(LeaseDir { path })
     }
 
+    /// Where the directory is.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Take the directory's lock, waiting while another caller holds it.
     ///
     /// # Errors

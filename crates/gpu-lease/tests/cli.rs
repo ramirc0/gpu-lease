@@ -1,5 +1,6 @@
 //! End-to-end tests of `gpu-lease` and its holder processes, run against a
-//! fake list of GPUs.
+//! fake list of GPUs. They read state through `status --json`; the table is
+//! for people.
 
 use std::fs::{self, File, OpenOptions};
 use std::path::PathBuf;
@@ -36,7 +37,9 @@ impl Machine {
                     .filter(|(gpu, _)| *gpu == index)
                     .map(|(_, pid)| *pid)
                     .collect();
-                json!({"index": index, "uuid": format!("GPU-{index}"), "processes": pids})
+                json!({"index": index, "uuid": format!("GPU-{index}"), "name": "Fake GPU",
+                    "memory": {"used": 1 << 30, "total": 16u64 << 30}, "utilization": 7,
+                    "processes": pids})
             })
             .collect();
         fs::write(
@@ -65,8 +68,17 @@ impl Machine {
         self.command(args).output().unwrap()
     }
 
-    fn status(&self) -> String {
-        stdout(&self.run(&["status"]))
+    fn report(&self) -> Value {
+        let out = self.run(&["status", "--json"]);
+        serde_json::from_str(&stdout(&out)).unwrap_or_else(|e| panic!("{e}: {}", stderr(&out)))
+    }
+
+    fn gpu(&self, index: usize) -> Value {
+        self.report()["gpus"][index].clone()
+    }
+
+    fn state(&self, index: usize) -> String {
+        self.gpu(index)["state"].as_str().unwrap().to_string()
     }
 
     fn record(&self, gpu: u32) -> Value {
@@ -108,8 +120,10 @@ fn an_acquired_gpu_stays_leased_after_the_command_exits_until_released() {
 
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "1\n");
-    let leased = format!("GPU 1: leased by {}, design (0 min ago)", me());
-    assert!(machine.status().contains(&leased), "{}", machine.status());
+    let gpu = machine.gpu(1);
+    assert_eq!(gpu["state"], "leased");
+    assert_eq!(gpu["lease"]["user"], me());
+    assert_eq!(gpu["lease"]["note"], "design");
 
     let release = machine.run(&["release", "1"]);
     assert!(
@@ -117,7 +131,7 @@ fn an_acquired_gpu_stays_leased_after_the_command_exits_until_released() {
         "{}",
         stderr(&release)
     );
-    assert!(machine.status().contains("GPU 1: free"));
+    assert_eq!(machine.state(1), "free");
 }
 
 #[test]
@@ -127,7 +141,7 @@ fn releasing_one_gpu_of_a_lease_keeps_the_others() {
     assert_eq!(stdout(&out), "1,2\n");
 
     let release = machine.run(&["release", "1"]);
-    let status = machine.status();
+    let states = (machine.state(1), machine.state(2));
     machine.run(&["release", "--all"]);
 
     assert!(
@@ -135,25 +149,31 @@ fn releasing_one_gpu_of_a_lease_keeps_the_others() {
         "{}",
         stderr(&release)
     );
-    assert!(status.contains("GPU 1: free"), "{status}");
-    assert!(status.contains("GPU 2: leased"), "{status}");
+    assert_eq!(states, ("free".into(), "leased".into()));
 }
 
 #[test]
 fn run_holds_the_gpu_while_its_job_runs_and_lets_go_after() {
     let machine = Machine::new(3);
-    let script = format!("{BIN} status; echo CVD=$CUDA_VISIBLE_DEVICES ORDER=$CUDA_DEVICE_ORDER");
+    let inside = machine.tmp.path().join("inside.json");
+    let script = format!(
+        "{BIN} status --json > {}; echo CVD=$CUDA_VISIBLE_DEVICES ORDER=$CUDA_DEVICE_ORDER",
+        inside.display()
+    );
 
     let out = machine.run(&["run", "--", "sh", "-c", &script]);
 
     assert!(out.status.success(), "{}", stderr(&out));
-    let text = stdout(&out);
+    assert_eq!(stdout(&out), "CVD=1 ORDER=PCI_BUS_ID\n");
+    let report: Value = serde_json::from_str(&fs::read_to_string(&inside).unwrap()).unwrap();
+    let lease = &report["gpus"][1]["lease"];
+    assert_eq!(report["gpus"][1]["state"], "leased");
+    assert_eq!(lease["user"], me());
     assert!(
-        text.contains(&format!("GPU 1: leased by {}, sh -c", me())),
-        "{text}"
+        lease["cmd"].as_str().unwrap().starts_with("sh -c"),
+        "{lease}"
     );
-    assert!(text.contains("CVD=1 ORDER=PCI_BUS_ID"), "{text}");
-    assert!(eventually(|| machine.status().contains("GPU 1: free")));
+    assert!(eventually(|| machine.state(1) == "free"));
 }
 
 #[test]
@@ -164,7 +184,7 @@ fn a_lease_ends_soon_after_its_command_fails_to_start() {
 
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("cannot run /nonexistent/job"));
-    assert!(eventually(|| machine.status().contains("GPU 1: free")));
+    assert!(eventually(|| machine.state(1) == "free"));
 }
 
 #[test]
@@ -176,7 +196,7 @@ fn the_holder_is_not_a_child_of_the_job() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    assert!(eventually(|| machine.status().contains("GPU 1: leased")));
+    assert!(eventually(|| machine.state(1) == "leased"));
 
     let holder = machine.record(1)["holder"]["pid"].as_u64().unwrap();
     let stat = fs::read_to_string(format!("/proc/{holder}/stat")).unwrap();
@@ -193,7 +213,7 @@ fn the_holder_is_not_a_child_of_the_job() {
     job.wait().unwrap();
 
     assert_ne!(parent, job.id());
-    assert!(eventually(|| machine.status().contains("GPU 1: free")));
+    assert!(eventually(|| machine.state(1) == "free"));
 }
 
 #[test]
@@ -205,7 +225,7 @@ fn release_all_spares_jobs_outside_the_callers_tree() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    assert!(eventually(|| machine.status().contains("GPU 1: leased")));
+    assert!(eventually(|| machine.state(1) == "leased"));
     machine.run(&["acquire", "--hours", "0.01"]);
 
     let all = machine.run(&["release", "--all"]);
@@ -244,10 +264,10 @@ fn a_lease_tied_to_a_pid_ends_with_that_process() {
 
     let out = machine.run(&["acquire", "--pid", &sleeper.id().to_string()]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(machine.status().contains("GPU 1: leased"));
+    assert_eq!(machine.state(1), "leased");
     sleeper.wait().unwrap();
 
-    assert!(eventually(|| machine.status().contains("GPU 1: free")));
+    assert!(eventually(|| machine.state(1) == "free"));
 }
 
 #[test]
@@ -255,9 +275,40 @@ fn an_acquired_lease_expires() {
     let machine = Machine::new(2);
 
     machine.run(&["acquire", "--hours", "0.0003"]);
-    assert!(machine.status().contains("GPU 1: leased"));
+    assert_eq!(machine.state(1), "leased");
 
-    assert!(eventually(|| machine.status().contains("GPU 1: free")));
+    assert!(eventually(|| machine.state(1) == "free"));
+}
+
+#[test]
+fn renew_moves_the_expiry_of_an_acquired_lease() {
+    let machine = Machine::new(2);
+    machine.run(&["acquire", "--hours", "0.0003"]);
+
+    let renew = machine.run(&["renew", "1", "--hours", "0.01"]);
+    thread::sleep(Duration::from_millis(2500));
+    let state = machine.state(1);
+    machine.run(&["release", "--all"]);
+
+    assert!(
+        stderr(&renew).contains("GPU 1: renewed"),
+        "{}",
+        stderr(&renew)
+    );
+    assert_eq!(state, "leased");
+}
+
+#[test]
+fn renew_leaves_a_lease_that_ends_with_its_process() {
+    let machine = Machine::new(2);
+
+    let out = machine.run(&["run", "--", BIN, "renew", "--all"]);
+
+    assert!(
+        stderr(&out).contains("GPU 1: ends with its process, so it has no expiry to renew"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -266,15 +317,30 @@ fn reserved_and_busy_gpus_are_skipped() {
     machine.set_processes(3, &[(1, 4242)]);
 
     let out = machine.run(&["acquire", "--hours", "0.01"]);
-    let status = machine.status();
+    let report = machine.report();
     machine.run(&["release", "--all"]);
 
     assert_eq!(stdout(&out), "2\n");
-    assert!(status.contains("GPU 0: reserved, never leased"), "{status}");
-    assert!(
-        status.contains("GPU 1: in use by another job (PID 4242)"),
-        "{status}"
-    );
+    assert_eq!(report["gpus"][0]["state"], "reserved");
+    assert_eq!(report["gpus"][1]["state"], "busy");
+    assert_eq!(report["gpus"][1]["processes"][0]["pid"], 4242);
+}
+
+#[test]
+fn status_names_the_owner_and_command_of_unleased_processes() {
+    let machine = Machine::new(2);
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    machine.set_processes(2, &[(1, sleeper.id())]);
+
+    let gpu = machine.gpu(1);
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+
+    assert_eq!(gpu["name"], "Fake GPU");
+    assert_eq!(gpu["memory"]["total"], 16u64 << 30);
+    assert_eq!(gpu["utilization"], 7);
+    assert_eq!(gpu["processes"][0]["user"], me());
+    assert_eq!(gpu["processes"][0]["command"], "sleep 30");
 }
 
 #[test]
@@ -285,7 +351,7 @@ fn a_short_claim_takes_nothing_and_says_why() {
 
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("wanted 3 GPU(s), 2 free. Nothing claimed"));
-    assert!(machine.status().ends_with("2 free: 1,2\n"));
+    assert_eq!(machine.report()["free"], json!([1, 2]));
 }
 
 #[test]
@@ -312,7 +378,7 @@ fn concurrent_acquires_never_share_a_gpu() {
 #[test]
 fn another_users_lease_is_shown_and_not_released() {
     let machine = Machine::new(2);
-    machine.status();
+    machine.report();
     let path = machine.leases().join("GPU-1.lock");
     let held: File = OpenOptions::new()
         .read(true)
@@ -322,49 +388,16 @@ fn another_users_lease_is_shown_and_not_released() {
         .open(&path)
         .unwrap();
     held.lock().unwrap();
-    let theirs = json!({"user": "someone", "uid": Uid::current().as_raw() + 1, "host": nix::unistd::gethostname().unwrap().to_string_lossy(),
-        "holder": null, "job": null, "note": "planted", "cmd": null,
-        "acquired_at": 0.0, "expires_at": null});
+    let host = nix::unistd::gethostname().unwrap();
+    let theirs = json!({"user": "someone", "uid": Uid::current().as_raw() + 1,
+        "host": host.to_string_lossy(), "holder": null, "job": null, "note": "planted",
+        "cmd": null, "acquired_at": 0.0, "expires_at": null});
     fs::write(&path, theirs.to_string()).unwrap();
 
-    let status = machine.status();
+    let gpu = machine.gpu(1);
     let release = machine.run(&["release", "1"]);
 
-    assert!(
-        status.contains("GPU 1: leased by someone, planted"),
-        "{status}"
-    );
+    assert_eq!(gpu["lease"]["user"], "someone");
     assert!(stderr(&release).contains("GPU 1: held by someone, not released"));
     drop(held);
-}
-
-#[test]
-fn renew_moves_the_expiry_of_an_acquired_lease() {
-    let machine = Machine::new(2);
-    machine.run(&["acquire", "--hours", "0.0003"]);
-
-    let renew = machine.run(&["renew", "1", "--hours", "0.01"]);
-    thread::sleep(Duration::from_millis(2500));
-    let status = machine.status();
-    machine.run(&["release", "--all"]);
-
-    assert!(
-        stderr(&renew).contains("GPU 1: renewed"),
-        "{}",
-        stderr(&renew)
-    );
-    assert!(status.contains("GPU 1: leased"), "{status}");
-}
-
-#[test]
-fn renew_leaves_a_lease_that_ends_with_its_process() {
-    let machine = Machine::new(2);
-
-    let out = machine.run(&["run", "--", BIN, "renew", "--all"]);
-
-    assert!(
-        stderr(&out).contains("GPU 1: ends with its process, so it has no expiry to renew"),
-        "{}",
-        stderr(&out)
-    );
 }

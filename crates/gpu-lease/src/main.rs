@@ -4,6 +4,7 @@ mod gpu;
 mod holder;
 mod lease;
 mod process;
+mod status;
 
 use std::collections::HashSet;
 use std::fmt::Display;
@@ -65,7 +66,11 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Show per-GPU state.
-    Status,
+    Status {
+        /// Print JSON for scripts instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Claim GPUs and print their indices on stdout, e.g. `1,2`.
     ///
@@ -388,8 +393,14 @@ fn start_holder(locked: &Locked, mut lease: Lease) -> io::Result<Process> {
     Ok(holder)
 }
 
-fn status(dir: &LeaseDir, caller: &Caller) {
-    let state = current_state(dir, &gpus(), &reserved());
+fn status(dir: &LeaseDir, caller: &Caller, json: bool) {
+    let gpus = gpus();
+    let state = current_state(dir, &gpus, &reserved());
+    if json {
+        let report = status::json(caller, dir.path(), &gpus, &state);
+        println!("{report:#}");
+        return;
+    }
     for line in describe(caller, &state) {
         println!("{line}");
     }
@@ -618,7 +629,7 @@ fn main() {
     let dir = LeaseDir::open(lease_dir()).unwrap_or_else(|e| fail(e));
     let caller = caller();
     match action {
-        Action::Status => status(&dir, &caller),
+        Action::Status { json } => status(&dir, &caller, json),
         Action::Acquire { count, hours, pid } => acquire(&dir, &caller, &count, hours, pid),
         Action::Release { gpus, all } => release(&dir, &caller, gpus, all),
         Action::Renew { gpus, all, hours } => renew(&dir, &caller, gpus, all, hours),
