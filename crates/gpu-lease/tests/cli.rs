@@ -497,3 +497,39 @@ fn policy_changes_refuse_unknown_users_and_gpus() {
     assert!(stderr(&gpu).contains("this machine has no GPU 9"));
     assert_eq!(audit_log(&machine), "");
 }
+
+#[test]
+fn gpu_takes_exactly_the_named_gpus_in_order() {
+    let machine = Machine::new(4);
+
+    let taken = machine.run(&["acquire", "--hours", "0.01", "--gpu", "3,1"]);
+    let held = machine.run(&["acquire", "--gpu", "1"]);
+    let reserved = machine.run(&["acquire", "--gpu", "0"]);
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(stdout(&taken), "3,1\n", "{}", stderr(&taken));
+    assert_eq!(held.status.code(), Some(1));
+    assert!(
+        stderr(&held).contains("wanted GPU(s) 1, 1 free"),
+        "{}",
+        stderr(&held)
+    );
+    assert!(
+        stderr(&reserved).contains("GPU 0 is reserved"),
+        "{}",
+        stderr(&reserved)
+    );
+}
+
+#[test]
+fn prefer_tries_the_named_gpus_first_and_falls_back() {
+    let machine = Machine::new(4);
+    machine.set_processes(4, &[(3, 4242)]);
+
+    let preferred = stdout(&machine.run(&["acquire", "--hours", "0.01", "--prefer", "2"]));
+    let fallback = stdout(&machine.run(&["acquire", "--hours", "0.01", "--prefer", "3,2"]));
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(preferred, "2\n");
+    assert_eq!(fallback, "1\n", "3 is busy and 2 is leased");
+}

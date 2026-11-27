@@ -22,7 +22,7 @@ use nix::unistd::{Uid, User, gethostname};
 use gpu::Gpu;
 use holder::HoldArgs;
 use lease::{DirLock, Lease, LeaseDir, Locked, Override, State, Want, now};
-use policy::{GpuList, Policy};
+use policy::{Barrier, GpuList, Policy};
 use process::{Process, lineage};
 
 /// Claim GPUs atomically so concurrent jobs do not collide.
@@ -198,6 +198,15 @@ struct Count {
     #[arg(long)]
     all: bool,
 
+    /// Claim exactly these GPUs, e.g. `5,3`, or fail. Their order is the
+    /// order of CUDA_VISIBLE_DEVICES.
+    #[arg(long, value_name = "GPUS", conflicts_with_all = ["n", "up_to", "all", "prefer"])]
+    gpu: Option<GpuList>,
+
+    /// Try these GPUs first, e.g. `6,7`, then any other free GPU.
+    #[arg(long, value_name = "GPUS")]
+    prefer: Option<GpuList>,
+
     /// What the GPUs are for. Shown in status.
     #[arg(long)]
     note: Option<String>,
@@ -218,11 +227,35 @@ struct Count {
 
 impl Count {
     fn want(&self) -> Want {
-        match self.up_to {
+        match (&self.gpu, self.up_to) {
+            (Some(list), _) => Want::Exactly(list.0.len()),
             _ if self.all => Want::All,
-            Some(n) => Want::UpTo(n),
-            None => Want::Exactly(self.n),
+            (None, Some(n)) => Want::UpTo(n),
+            (None, None) => Want::Exactly(self.n),
         }
+    }
+
+    /// The GPUs to try, in order: the --gpu list alone, or the --prefer list
+    /// and then every other GPU.
+    fn ranked<'a>(&self, gpus: &'a [Gpu]) -> Vec<&'a Gpu> {
+        let find = |index: &u32| {
+            gpus.iter()
+                .find(|gpu| gpu.index == *index)
+                .unwrap_or_else(|| fail(format!("this machine has no GPU {index}")))
+        };
+        if let Some(list) = &self.gpu {
+            return list.0.iter().map(find).collect();
+        }
+        let preferred: Vec<&Gpu> = self
+            .prefer
+            .iter()
+            .flat_map(|list| &list.0)
+            .map(find)
+            .collect();
+        let rest = gpus
+            .iter()
+            .filter(|gpu| !preferred.iter().any(|p| p.index == gpu.index));
+        preferred.iter().copied().chain(rest).collect()
     }
 }
 
@@ -356,16 +389,35 @@ fn report(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], policy: &Policy, state:
 fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Terms) -> Vec<u32> {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
     let policy = policy(dir, &lock);
-    let open = |gpu: &&Gpu| {
-        let barrier = policy.barrier(
+    let barrier = |gpu: &Gpu| {
+        policy.barrier(
             gpu.index,
             &caller.user,
             count.allow_reserved,
             count.ignore_claims,
-        );
-        gpu.processes.is_empty() && barrier.is_none()
+        )
     };
-    let candidates: Vec<&Gpu> = gpus.iter().filter(open).collect();
+    let ranked = count.ranked(gpus);
+    if count.gpu.is_some()
+        && let Some((gpu, barred)) = ranked.iter().find_map(|gpu| Some((gpu, barrier(gpu)?)))
+    {
+        fail(match barred {
+            Barrier::Reserved(note) => {
+                format!(
+                    "GPU {} is reserved ({note}); --allow-reserved takes it",
+                    gpu.index
+                )
+            }
+            Barrier::ClaimedBy(owner) => format!(
+                "GPU {} is claimed by {owner}; --ignore-claims --reason takes it",
+                gpu.index
+            ),
+        });
+    }
+    let candidates: Vec<&Gpu> = ranked
+        .into_iter()
+        .filter(|gpu| gpu.processes.is_empty() && barrier(gpu).is_none())
+        .collect();
     let claim = dir
         .claim(&lock, &candidates, count.want())
         .unwrap_or_else(|e| fail(e));
@@ -374,13 +426,14 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
             .state(&lock, gpus, &policy, &caller.user)
             .unwrap_or_else(|e| fail(e));
         report(dir, caller, gpus, &policy, &state);
-        let wanted = match count.want() {
-            Want::Exactly(n) => n.to_string(),
-            Want::UpTo(_) | Want::All => "any".to_string(),
+        let wanted = match (&count.gpu, count.want()) {
+            (Some(list), _) => format!("GPU(s) {}", join_ids(&list.0)),
+            (None, Want::Exactly(n)) => format!("{n} GPU(s)"),
+            (None, Want::UpTo(_) | Want::All) => "any GPU(s)".to_string(),
         };
         let free = lease::free(&state).len();
         fail(format!(
-            "wanted {wanted} GPU(s), {free} free. Nothing claimed; wait and retry."
+            "wanted {wanted}, {free} free. Nothing claimed; wait and retry."
         ))
     };
 
@@ -832,6 +885,18 @@ mod tests {
         };
         assert!(count.ignore_claims);
         assert_eq!(count.reason.as_deref(), Some("deadline"));
+    }
+
+    #[test]
+    fn gpu_takes_exact_gpus_and_sets_the_count() {
+        assert_eq!(count_of(&["acquire", "--gpu", "5,3"]), Want::Exactly(2));
+        assert_eq!(
+            count_of(&["run", "--prefer", "6", "-n", "2", "--", "x"]),
+            Want::Exactly(2)
+        );
+        assert!(parse(&["acquire", "--gpu", "1", "-n", "2"]).is_err());
+        assert!(parse(&["acquire", "--gpu", "1", "--prefer", "2"]).is_err());
+        assert!(parse(&["acquire", "--gpu", "1", "--all"]).is_err());
     }
 
     #[test]
