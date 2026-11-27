@@ -2,17 +2,19 @@
 
 ## Install
 
-From the root of the `pgl-utils` repository:
+From GitHub, as a collaborator on the private repository:
+
+```sh
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ssh://git@github.com/ramirc0/pgl-utils.git gpu-lease
+```
+
+`CARGO_NET_GIT_FETCH_WITH_CLI` makes cargo clone with `git`, so your SSH setup works. Add `--tag gpu-lease-v0.1.0` to pin a release. From a clone, run this at its root instead:
 
 ```sh
 cargo install --locked --path crates/gpu-lease
 ```
 
-On the js hosts, `/home` is CephFS. If cargo hangs while it reads `~/.cargo/registry`, build with its cache on local disk:
-
-```sh
-CARGO_HOME=/scratch/$USER/cargo cargo install --locked --path crates/gpu-lease --root ~/.cargo
-```
+On the js hosts, `/home` is CephFS. If cargo hangs while it reads `~/.cargo/registry`, put its cache on local disk with `CARGO_HOME=/scratch/$USER/cargo`, and add `--root ~/.cargo` so the binary still lands in `~/.cargo/bin`.
 
 ## The Lease Directory
 
