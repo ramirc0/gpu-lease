@@ -59,6 +59,14 @@ impl Machine {
         .unwrap();
     }
 
+    /// Make the driver report `problem` for GPU `index`.
+    fn break_gpu(&self, index: usize, problem: &str) {
+        let path = self.tmp.path().join("gpus.json");
+        let mut list: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        list[index]["problem"] = json!(problem);
+        fs::write(&path, list.to_string()).unwrap();
+    }
+
     fn leases(&self) -> PathBuf {
         self.tmp.path().join("leases")
     }
@@ -691,4 +699,21 @@ fn a_waiting_caller_still_starts_holders_after_its_binary_is_replaced() {
     machine.run(&["release", "--all"]);
 
     assert_eq!(stdout(&out), "1\n", "{}", stderr(&out));
+}
+
+#[test]
+fn a_gpu_the_driver_reports_a_problem_with_is_shown_and_never_leased() {
+    let machine = Machine::new(3);
+    machine.break_gpu(1, "NVML: the GPU has fallen off the bus");
+
+    let gpu = machine.gpu(1);
+    let named = machine.run(&["acquire", "--gpu", "1"]);
+    let taken = machine.run(&["acquire", "--hours", "0.01"]);
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(gpu["state"], "unusable");
+    assert_eq!(gpu["problem"], "NVML: the GPU has fallen off the bus");
+    assert_eq!(named.status.code(), Some(1));
+    assert!(stderr(&named).contains("GPU 1 is unusable: NVML: the GPU has fallen off the bus"));
+    assert_eq!(stdout(&taken), "2\n", "{}", stderr(&taken));
 }

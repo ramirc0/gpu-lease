@@ -286,6 +286,10 @@ impl LeaseDir {
     pub fn state(&self, lock: &DirLock, gpus: &[Gpu], policy: &Policy, user: &str) -> State {
         let mut state = State::new();
         for gpu in gpus {
+            if let Some(problem) = &gpu.problem {
+                state.insert(gpu.index, GpuState::Unusable(problem.clone()));
+                continue;
+            }
             let claim = policy.claims.get(&gpu.index).filter(|owner| *owner != user);
             let leased = match self.is_leased(lock, gpu) {
                 Ok(leased) => leased,

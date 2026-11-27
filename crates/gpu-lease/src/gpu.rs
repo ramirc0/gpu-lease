@@ -22,6 +22,10 @@ pub struct Gpu {
     #[serde(default)]
     pub utilization: Option<u32>,
     pub processes: Vec<u32>,
+    /// Why this GPU cannot be leased, such as an error from the driver or
+    /// MIG being enabled. Such a GPU is never leased.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// A GPU's memory, in bytes.
@@ -33,13 +37,14 @@ pub struct Memory {
 
 /// Every GPU, in index order.
 ///
-/// Debug builds read the list from the JSON file that GPU_LEASE_FAKE_GPUS
-/// names, so tests can run without GPUs.
+/// A GPU that the driver reports an error for, or that has MIG enabled, comes
+/// back with a `problem`, so the other GPUs stay usable. Debug builds read the
+/// list from the JSON file that GPU_LEASE_FAKE_GPUS names, so tests can run
+/// without GPUs.
 ///
 /// # Errors
 ///
-/// Fails when NVML cannot be loaded or queried, or when a GPU has MIG
-/// enabled, since leases cover whole GPUs.
+/// Fails when NVML cannot be loaded or cannot count the GPUs.
 pub fn gpus() -> Result<Vec<Gpu>, String> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("GPU_LEASE_FAKE_GPUS") {
@@ -49,35 +54,49 @@ pub fn gpus() -> Result<Vec<Gpu>, String> {
 
     let nvml = Nvml::init().map_err(|e| format!("cannot load NVML: {e}"))?;
     let count = nvml.device_count().map_err(|e| format!("NVML: {e}"))?;
-    (0..count)
-        .map(|index| {
-            let failed = |e: NvmlError| format!("NVML, GPU {index}: {e}");
-            let device = nvml.device_by_index(index).map_err(failed)?;
-            match device.mig_mode() {
-                Ok(mode) if mode.current == NVML_DEVICE_MIG_ENABLE => {
-                    return Err(format!(
-                        "MIG is enabled on GPU {index}; gpu-lease leases whole GPUs only"
-                    ));
-                }
-                Ok(_) | Err(NvmlError::NotSupported) => {}
-                Err(e) => return Err(failed(e)),
-            }
-            Ok(Gpu {
-                index,
-                uuid: device.uuid().map_err(failed)?,
-                name: device.name().map_err(failed)?,
-                memory: device.memory_info().ok().map(|memory| Memory {
-                    used: memory.used,
-                    total: memory.total,
-                }),
-                utilization: device.utilization_rates().ok().map(|rates| rates.gpu),
-                processes: device
-                    .running_compute_processes()
-                    .map_err(failed)?
-                    .into_iter()
-                    .map(|p| p.pid)
-                    .collect(),
-            })
-        })
-        .collect()
+    Ok((0..count).map(|index| gpu(&nvml, index)).collect())
+}
+
+/// GPU `index` as NVML reports it.
+fn gpu(nvml: &Nvml, index: u32) -> Gpu {
+    let broken = |uuid: String, problem: String| Gpu {
+        index,
+        uuid,
+        name: String::new(),
+        memory: None,
+        utilization: None,
+        processes: Vec::new(),
+        problem: Some(problem),
+    };
+    let unknown = format!("unknown-{index}");
+    let device = match nvml.device_by_index(index) {
+        Ok(device) => device,
+        Err(e) => return broken(unknown, format!("NVML: {e}")),
+    };
+    let uuid = device.uuid().unwrap_or(unknown);
+    match device.mig_mode() {
+        Ok(mode) if mode.current == NVML_DEVICE_MIG_ENABLE => {
+            return broken(
+                uuid,
+                "MIG is enabled, and gpu-lease leases whole GPUs only".into(),
+            );
+        }
+        Ok(_) | Err(NvmlError::NotSupported) => {}
+        Err(e) => return broken(uuid, format!("NVML: {e}")),
+    }
+    match device.running_compute_processes() {
+        Ok(processes) => Gpu {
+            index,
+            name: device.name().unwrap_or_default(),
+            memory: device.memory_info().ok().map(|memory| Memory {
+                used: memory.used,
+                total: memory.total,
+            }),
+            utilization: device.utilization_rates().ok().map(|rates| rates.gpu),
+            processes: processes.into_iter().map(|p| p.pid).collect(),
+            problem: None,
+            uuid,
+        },
+        Err(e) => broken(uuid, format!("NVML: {e}")),
+    }
 }

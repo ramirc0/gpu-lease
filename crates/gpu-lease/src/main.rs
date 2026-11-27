@@ -62,7 +62,8 @@ use process::{Process, lineage};
 /// to the leased indices, so torch sees them as cuda:0..N-1. GPU_LEASE_IDS
 /// carries the physical indices in both forms. Both set
 /// CUDA_DEVICE_ORDER=PCI_BUS_ID, so CUDA numbers GPUs as `nvidia-smi` does.
-/// GPUs with MIG enabled are refused, since leases cover whole GPUs.
+/// A GPU with MIG enabled, or one the driver reports an error for, shows as
+/// unusable and is never leased.
 ///
 /// This is not a scheduler. Nothing stops a job that ignores the tool, and
 /// there is no queue: `--wait` retries until GPUs free up, in no set order.
@@ -461,6 +462,15 @@ fn try_take(
     };
     let ranked = count.ranked(gpus);
     if count.gpu.is_some()
+        && let Some(gpu) = ranked.iter().find(|gpu| gpu.problem.is_some())
+    {
+        fail(format!(
+            "GPU {} is unusable: {}",
+            gpu.index,
+            gpu.problem.as_deref().unwrap_or_default()
+        ));
+    }
+    if count.gpu.is_some()
         && let Some((gpu, barred)) = ranked.iter().find_map(|gpu| Some((gpu, barrier(gpu)?)))
     {
         fail(match barred {
@@ -478,7 +488,7 @@ fn try_take(
     }
     let candidates: Vec<&Gpu> = ranked
         .into_iter()
-        .filter(|gpu| gpu.processes.is_empty() && barrier(gpu).is_none())
+        .filter(|gpu| gpu.problem.is_none() && gpu.processes.is_empty() && barrier(gpu).is_none())
         .collect();
     let Some(claim) = dir.claim(&lock, &candidates, count.want()) else {
         let state = dir.state(&lock, gpus, &policy, &caller.user);

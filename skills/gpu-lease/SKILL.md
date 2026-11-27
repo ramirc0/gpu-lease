@@ -69,7 +69,7 @@ gpu-lease status --json   # the same, for scripts
 gpu-lease status --json | jq '.free | length'
 ```
 
-States are `free`, `leased`, `busy` (a process runs without a lease), `reserved`, `claimed` (kept for another user) and `unusable` (you cannot open the GPU's lock file, and the details say who can fix it). The table's footer counts the GPUs free to you. In the JSON, `.free` lists them. Each entry of `.gpus` holds `state`, `lease`, `processes`, `reserved`, `claimed_by` and `problem`.
+States are `free`, `leased`, `busy` (a process runs without a lease), `reserved`, `claimed` (kept for another user) and `unusable` (the driver reports a problem with the GPU, MIG is on, or you cannot open its lock file; the details say what). The table's footer counts the GPUs free to you. In the JSON, `.free` lists them. Each entry of `.gpus` holds `state`, `lease`, `processes`, `reserved`, `claimed_by` and `problem`.
 
 ## Claims and Reservations
 
@@ -91,7 +91,7 @@ Every policy change goes to `audit.log` in the lease directory. So does every le
 | `wanted 2 GPU(s), 1 free. Nothing claimed` | Too few GPUs are free. Retry with `--wait` or ask for fewer GPUs. |
 | `GPU 0 is reserved (...)` or `GPU 4 is claimed by alice` | `--gpu` named a GPU set aside for others. Pick another, or ask the user. |
 | `--reason explains --ignore-claims or --allow-reserved` | `--reason` came without a flag that overrides the policy. Drop it. |
-| `MIG is enabled on GPU N` | `gpu-lease` leases whole GPUs only. |
+| `GPU 3 is unusable: ...` | `--gpu` named a GPU that is broken or closed to you. Pick another, or ask the user. |
 | `cannot load NVML` | This host has no NVIDIA driver. |
 | `cannot create it` or `you cannot write to it` | The lease directory is missing or closed to you. The message names who can fix it. Read `references/admin.md`. |
 

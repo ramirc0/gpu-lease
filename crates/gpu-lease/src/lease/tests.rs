@@ -19,6 +19,7 @@ fn gpus(n: u32) -> Vec<Gpu> {
             memory: None,
             utilization: None,
             processes: Vec::new(),
+            problem: None,
         })
         .collect()
 }

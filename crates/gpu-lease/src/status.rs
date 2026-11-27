@@ -312,6 +312,7 @@ mod tests {
                 }),
                 utilization: Some(42),
                 processes: Vec::new(),
+                problem: None,
             })
             .collect()
     }
