@@ -14,6 +14,7 @@ Every user on a machine shares one lease directory, so all users' leases see eac
 - GPU work on these hosts MUST go through `gpu-lease run` or `gpu-lease acquire`. You MUST NOT pick GPUs from `nvidia-smi` or set `CUDA_VISIBLE_DEVICES` by hand, because another job can take the same GPU in between.
 - If nothing is free, you MUST NOT launch anyway. Wait with `--wait` or ask for fewer GPUs. If neither works, ask the user.
 - You MUST NOT pass `--allow-reserved` or `--ignore-claims` unless the user explicitly asks for it. Both take GPUs that someone set aside, and every override goes to a lab-wide audit log. When the user does ask, pass their reason as `--reason TEXT`, so that the log says why. `--ignore-claims` requires it.
+- Inside a container, such as Apptainer or Docker, the host's lease directory MUST be bound in, as with `apptainer exec --bind /scratch`. Otherwise, run `gpu-lease` on the host. A lease in a directory private to the container protects nothing.
 - Scripts MUST read `gpu-lease status --json`. The table is for people, and its layout can change.
 
 ## Run a Job
@@ -93,6 +94,7 @@ Every policy change goes to `audit.log` in the lease directory. So does every le
 | `--reason explains --ignore-claims or --allow-reserved` | `--reason` came without a flag that overrides the policy. Drop it. |
 | `GPU 3 is unusable: ...` | `--gpu` named a GPU that is broken or closed to you. Pick another, or ask the user. |
 | `cannot load NVML` | This host has no NVIDIA driver. |
+| `missing inside a container` | The host's lease directory is not bound in. Bind it, or run `gpu-lease` on the host. |
 | `cannot create it` or `you cannot write to it` | The lease directory is missing or closed to you. The message names who can fix it. Read `references/admin.md`. |
 
 Jobs started with Jacob Schreiber's older Python `gpu-lease` keep their leases in `~/.gpu-leases`, which this tool does not read. They count as `busy` once their processes run.

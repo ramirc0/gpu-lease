@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -380,6 +380,16 @@ fn lease_dir() -> PathBuf {
         return PathBuf::from(dir);
     }
     PathBuf::from(LEASE_DIR)
+}
+
+/// Whether this runs inside a container, whose /scratch is the host's only
+/// when it was bound in.
+fn in_container() -> bool {
+    ["APPTAINER_CONTAINER", "SINGULARITY_CONTAINER"]
+        .iter()
+        .any(|var| std::env::var_os(var).is_some())
+        || Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
 }
 
 fn gpus() -> Vec<Gpu> {
@@ -857,7 +867,15 @@ fn main() {
         Action::Hold(args) => holder::hold(&args),
         action => action,
     };
-    let dir = LeaseDir::open(lease_dir()).unwrap_or_else(|e| fail(e));
+    let path = lease_dir();
+    if !path.exists() && in_container() {
+        fail(format!(
+            "{}: missing inside a container. Leases count only in the host's directory, so run \
+             gpu-lease on the host or bind it in, as with `apptainer exec --bind /scratch`.",
+            path.display()
+        ));
+    }
+    let dir = LeaseDir::open(path).unwrap_or_else(|e| fail(e));
     let caller = caller();
     match action {
         Action::Status { json } => status(&dir, &caller, json),

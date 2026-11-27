@@ -60,6 +60,7 @@ gpu-lease reserve 0 --note "maintenance"        # keep GPUs from everyone
 * `--gpu 5,3` claims exactly those GPUs, in that order. `--prefer 6,7` tries those first, then any free GPU.
 * `--wait SECONDS` keeps trying until GPUs free up, and `--wait inf` waits for good. The default, 0, fails at once.
 * `--allow-reserved` also leases reserved GPUs, with an optional `--reason`. `GPU_LEASE_RESERVED=0,1` replaces the reservations for one caller.
+* Inside a container, bind the host's lease directory in, as with `apptainer exec --bind /scratch`, or run `gpu-lease` on the host. A lease in a directory private to the container protects nothing, so `gpu-lease` refuses to create one there.
 * `--ignore-claims --reason TEXT` takes GPUs that other users claimed. Every change to claims or reservations, and every override, goes to `audit.log` in the lease directory.
 
 ## Help

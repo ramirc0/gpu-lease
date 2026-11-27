@@ -93,7 +93,9 @@ impl Machine {
             .env("GPU_LEASE_FAKE_GPUS", self.tmp.path().join("gpus.json"))
             .env_remove("GPU_LEASE_RESERVED")
             .env_remove("CUDA_VISIBLE_DEVICES")
-            .env_remove("CUDA_DEVICE_ORDER");
+            .env_remove("CUDA_DEVICE_ORDER")
+            .env_remove("APPTAINER_CONTAINER")
+            .env_remove("SINGULARITY_CONTAINER");
         cmd
     }
 
@@ -751,4 +753,29 @@ fn a_claim_stays_with_its_card_when_the_gpus_are_renumbered() {
 
     assert_eq!(report["gpus"][1]["claimed_by"], "root", "{report}");
     assert_eq!(report["gpus"][2]["claimed_by"], Value::Null, "{report}");
+}
+
+#[test]
+fn inside_a_container_a_missing_lease_directory_is_not_created() {
+    let fresh = Machine::bare(2);
+    let bound = Machine::new(2);
+    let in_container = |machine: &Machine| {
+        machine
+            .command(&["status"])
+            .env("APPTAINER_CONTAINER", "/images/torch.sif")
+            .output()
+            .unwrap()
+    };
+
+    let refused = in_container(&fresh);
+    let allowed = in_container(&bound);
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("inside a container"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!fresh.leases().exists());
+    assert!(allowed.status.success(), "{}", stderr(&allowed));
 }
