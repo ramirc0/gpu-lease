@@ -21,6 +21,7 @@ pub fn name(state: &GpuState) -> &'static str {
         GpuState::Reserved(_) => "reserved",
         GpuState::Busy(_) => "busy",
         GpuState::Claimed(_) => "claimed",
+        GpuState::Unusable(_) => "unusable",
         GpuState::Free => "free",
     }
 }
@@ -33,6 +34,10 @@ pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], policy: &Policy, state: &
             let doing = &state[&gpu.index];
             let lease = match doing {
                 GpuState::Leased(lease) => json!(lease),
+                _ => Value::Null,
+            };
+            let problem = match doing {
+                GpuState::Unusable(why) => json!(why),
                 _ => Value::Null,
             };
             let processes: Vec<Value> = gpu
@@ -53,6 +58,7 @@ pub fn json(caller: &Caller, dir: &Path, gpus: &[Gpu], policy: &Policy, state: &
                 "lease": lease,
                 "reserved": policy.reserved.get(&gpu.index),
                 "claimed_by": policy.claims.get(&gpu.index),
+                "problem": problem,
                 "processes": processes,
             })
         })
@@ -231,6 +237,7 @@ fn row(caller: &Caller, gpu: &Gpu, policy: &Policy, doing: &GpuState) -> Row {
         }
         GpuState::Reserved(note) => (none(), none(), note.clone(), Paint::Dim),
         GpuState::Claimed(owner) => (owner.clone(), none(), String::new(), Paint::Magenta),
+        GpuState::Unusable(why) => (none(), none(), why.clone(), Paint::Red),
         GpuState::Free => {
             let mine = policy.claims.get(&gpu.index) == Some(&caller.user);
             let details = if mine { "claimed for you" } else { "" };

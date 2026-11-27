@@ -8,17 +8,19 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
-use std::io::{self, ErrorKind};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nix::libc::O_NOFOLLOW;
+use nix::unistd::{AccessFlags, Gid, Group, access};
 use serde::{Deserialize, Serialize};
 
 use crate::gpu::Gpu;
 use crate::policy::{Override, Policy};
-use crate::process::Process;
+use crate::process::{Process, user_name};
 
 /// Who holds a lease, for what, and until when. Every lock file of the lease
 /// holds a copy.
@@ -42,13 +44,15 @@ pub struct Lease {
 
 /// What a GPU is doing. A lease whose record cannot be read is
 /// `Leased(None)`. `Claimed` names the user who claimed a GPU that is
-/// otherwise free.
+/// otherwise free. `Unusable` holds why this user cannot open the GPU's lock
+/// file, and who can fix it.
 #[derive(Debug, PartialEq)]
 pub enum GpuState {
     Leased(Option<Lease>),
     Reserved(String),
     Busy(Vec<u32>),
     Claimed(String),
+    Unusable(String),
     Free,
 }
 
@@ -102,38 +106,84 @@ pub fn free(state: &State) -> Vec<u32> {
 /// The lease recorded in the lock file at `path`, or `None` when the file is
 /// missing or does not hold a whole record.
 pub fn read(path: &Path) -> Option<Lease> {
-    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    let mut text = String::new();
+    open_read(path).ok()??.read_to_string(&mut text).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
+/// Put `path` in front of an error. A refusal also says who can let every
+/// user use the file.
 fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
-    move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+    move |e| {
+        let fix = match fs::symlink_metadata(path) {
+            Ok(meta) if e.kind() == ErrorKind::PermissionDenied => format!(
+                "; {} or root can open it to everyone with `chmod 666 {}`",
+                user_name(meta.uid()),
+                path.display()
+            ),
+            _ => String::new(),
+        };
+        io::Error::new(e.kind(), format!("{}: {e}{fix}", path.display()))
+    }
+}
+
+/// Open `file` up to every user if it lacks `rw-rw-rw-`, as a file does when
+/// its creator was killed between making it and opening it up. Only its owner
+/// or root may change it, so a refusal is ignored.
+fn share(file: &File) {
+    if file
+        .metadata()
+        .is_ok_and(|meta| meta.mode() & 0o666 != 0o666)
+    {
+        let _ = file.set_permissions(Permissions::from_mode(0o666));
+    }
+}
+
+/// Open a file of the lease directory for reading, or `None` when it is
+/// missing.
+///
+/// Files of the lease directory never follow a symbolic link: the directory is
+/// world-writable, so a planted link could otherwise make another user's
+/// `gpu-lease` change the file it points to.
+fn open_read(path: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => {
+            share(&file);
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(at(path)(e)),
+    }
 }
 
 /// Open a file of the lease directory for reading and writing. A missing file
 /// is created readable and writable by everyone, so the directory's own mode
 /// decides who takes part. An existing file is opened without O_CREAT, which
 /// `fs.protected_regular` refuses on other users' files in sticky
-/// directories.
+/// directories. Like [`open_read`], it never follows a symbolic link.
 fn open_shared(path: &Path) -> io::Result<File> {
-    let open = || OpenOptions::new().read(true).write(true).open(path);
-    match open() {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        result => return result.map_err(at(path)),
+    let open = |create: bool| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(create)
+            .custom_flags(O_NOFOLLOW)
+            .open(path)
+    };
+    let file = match open(false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => match open(true) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => open(false),
+            created => created,
+        },
+        opened => opened,
     }
-    match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(file) => {
-            file.set_permissions(Permissions::from_mode(0o666))
-                .map_err(at(path))?;
-            Ok(file)
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => open().map_err(at(path)),
-        Err(e) => Err(at(path)(e)),
-    }
+    .map_err(at(path))?;
+    share(&file);
+    Ok(file)
 }
 
 fn write_lease(file: &File, lease: &Lease) -> io::Result<()> {
@@ -148,11 +198,38 @@ impl LeaseDir {
     ///
     /// # Errors
     ///
-    /// Fails when a missing directory cannot be created.
+    /// Fails when a missing directory cannot be created, or when this user
+    /// cannot write to it. The error says who can fix it.
     pub fn open(path: PathBuf) -> io::Result<LeaseDir> {
+        let shown = path.display();
         if !path.exists() {
-            fs::create_dir_all(&path).map_err(at(&path))?;
+            fs::create_dir_all(&path).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{shown}: cannot create it ({e}); an admin can create it with \
+                         `install -d -m 1777 {shown}`"
+                    ),
+                )
+            })?;
             fs::set_permissions(&path, Permissions::from_mode(0o1777)).map_err(at(&path))?;
+        }
+        if let Err(errno) = access(&path, AccessFlags::W_OK | AccessFlags::X_OK) {
+            let meta = fs::metadata(&path).map_err(at(&path))?;
+            let group = Group::from_gid(Gid::from_raw(meta.gid()))
+                .ok()
+                .flatten()
+                .map_or_else(|| meta.gid().to_string(), |group| group.name);
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "{shown}: you cannot write to it ({errno}). It has mode {:o} and belongs to \
+                     {} in group {group}. Its owner or root can open it to everyone with \
+                     `chmod 1777 {shown}`, or an admin can add you to {group}.",
+                    meta.mode() & 0o7777,
+                    user_name(meta.uid()),
+                ),
+            ));
         }
         Ok(LeaseDir { path })
     }
@@ -186,10 +263,8 @@ impl LeaseDir {
     /// Fails when the lock file exists but cannot be opened or tested.
     pub fn is_leased(&self, _lock: &DirLock, gpu: &Gpu) -> io::Result<bool> {
         let path = self.lock_path(gpu);
-        let file = match File::open(&path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(at(&path)(e)),
+        let Some(file) = open_read(&path)? else {
+            return Ok(false);
         };
         match file.try_lock_shared() {
             Ok(()) => Ok(false),
@@ -206,22 +281,20 @@ impl LeaseDir {
 
     /// What each GPU in `gpus` is doing, as `user` sees it. A lease outranks
     /// a reservation, a reservation outranks compute processes, and those
-    /// outrank another user's claim.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a lock file cannot be tested.
-    pub fn state(
-        &self,
-        lock: &DirLock,
-        gpus: &[Gpu],
-        policy: &Policy,
-        user: &str,
-    ) -> io::Result<State> {
+    /// outrank another user's claim. A GPU whose lock file cannot be tested is
+    /// `Unusable`, so one bad file never stops the whole command.
+    pub fn state(&self, lock: &DirLock, gpus: &[Gpu], policy: &Policy, user: &str) -> State {
         let mut state = State::new();
         for gpu in gpus {
             let claim = policy.claims.get(&gpu.index).filter(|owner| *owner != user);
-            let doing = if self.is_leased(lock, gpu)? {
+            let leased = match self.is_leased(lock, gpu) {
+                Ok(leased) => leased,
+                Err(e) => {
+                    state.insert(gpu.index, GpuState::Unusable(e.to_string()));
+                    continue;
+                }
+            };
+            let doing = if leased {
                 GpuState::Leased(self.lease(gpu))
             } else if let Some(note) = policy.reserved.get(&gpu.index) {
                 GpuState::Reserved(note.clone())
@@ -234,7 +307,7 @@ impl LeaseDir {
             };
             state.insert(gpu.index, doing);
         }
-        Ok(state)
+        state
     }
 
     /// The policy in this directory, or the default when it has none.
@@ -244,13 +317,13 @@ impl LeaseDir {
     /// Fails when the policy file cannot be read or parsed.
     pub fn policy(&self, _lock: &DirLock) -> io::Result<Policy> {
         let path = self.path.join("policy.json");
-        match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|e| {
-                io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display()))
-            }),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Policy::default()),
-            Err(e) => Err(at(&path)(e)),
-        }
+        let Some(mut file) = open_read(&path)? else {
+            return Ok(Policy::default());
+        };
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(at(&path))?;
+        serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", path.display())))
     }
 
     /// Replace the policy in this directory.
@@ -282,17 +355,8 @@ impl LeaseDir {
 
     /// Lock the first unleased GPUs among `candidates`, in order, as many as
     /// `want` asks for. Returns `None`, holding nothing, when too few are
-    /// unleased.
-    ///
-    /// # Errors
-    ///
-    /// Fails when a lock file cannot be opened or locked.
-    pub fn claim(
-        &self,
-        _lock: &DirLock,
-        candidates: &[&Gpu],
-        want: Want,
-    ) -> io::Result<Option<Vec<Locked>>> {
+    /// unleased. A GPU whose lock file cannot be opened or locked is skipped.
+    pub fn claim(&self, _lock: &DirLock, candidates: &[&Gpu], want: Want) -> Option<Vec<Locked>> {
         let limit = match want {
             Want::Exactly(n) | Want::UpTo(n) => n,
             Want::All => usize::MAX,
@@ -303,22 +367,22 @@ impl LeaseDir {
                 break;
             }
             let path = self.lock_path(gpu);
-            let file = open_shared(&path)?;
-            match file.try_lock() {
-                Ok(()) => claim.push(Locked {
+            let Ok(file) = open_shared(&path) else {
+                continue;
+            };
+            if file.try_lock().is_ok() {
+                claim.push(Locked {
                     index: gpu.index,
                     file,
                     path,
-                }),
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(e)) => return Err(at(&path)(e)),
+                });
             }
         }
         let enough = match want {
             Want::Exactly(n) => claim.len() == n,
             Want::UpTo(_) | Want::All => !claim.is_empty(),
         };
-        Ok(enough.then_some(claim))
+        enough.then_some(claim)
     }
 
     /// Replace the lease recorded for `gpu`.

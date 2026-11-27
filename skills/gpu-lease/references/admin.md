@@ -43,7 +43,9 @@ Moving to a new directory MUST happen while no leases are held, since leases in 
 | `policy.json` | Reservations and claims, such as `{"reserved": {"0": "maintenance"}, "claims": {"4": "alice"}}`. Without it, nothing is reserved or claimed. |
 | `audit.log` | One line per policy change, and per lease that takes a reserved or claimed GPU, with the time and the user. |
 
-`gpu-lease` creates every file with mode 0666, so the directory's mode alone decides who takes part. The directory is sticky, so users cannot delete each other's files.
+`gpu-lease` creates every file with mode 0666, so the directory's mode alone decides who takes part. A file left without `rw-rw-rw-`, as by a process killed while it made the file, is opened up by the next command its owner or root runs. The directory is sticky, so users cannot delete each other's files.
+
+`gpu-lease` never follows a symbolic link in the lease directory, since anyone can write there. A link in place of a lock file makes that GPU `unusable` until its owner or root deletes the link.
 
 ## Holder Processes
 

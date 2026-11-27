@@ -335,18 +335,14 @@ fn effective(shared: &Policy) -> Policy {
 }
 
 fn caller() -> Caller {
-    let uid = Uid::current();
-    let user = User::from_uid(uid)
-        .ok()
-        .flatten()
-        .map_or_else(|| uid.to_string(), |user| user.name);
+    let uid = Uid::current().as_raw();
     let host = gethostname()
         .unwrap_or_else(|e| fail(format!("cannot read hostname: {e}")))
         .to_string_lossy()
         .into_owned();
     Caller {
-        uid: uid.as_raw(),
-        user,
+        uid,
+        user: process::user_name(uid),
         host,
     }
 }
@@ -392,9 +388,7 @@ fn colors(stream: &impl IsTerminal) -> bool {
 fn snapshot(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu]) -> (Policy, State) {
     let lock = dir.lock().unwrap_or_else(|e| fail(e));
     let policy = effective(&shared_policy(dir, &lock));
-    let state = dir
-        .state(&lock, gpus, &policy, &caller.user)
-        .unwrap_or_else(|e| fail(e));
+    let state = dir.state(&lock, gpus, &policy, &caller.user);
     (policy, state)
 }
 
@@ -486,13 +480,8 @@ fn try_take(
         .into_iter()
         .filter(|gpu| gpu.processes.is_empty() && barrier(gpu).is_none())
         .collect();
-    let claim = dir
-        .claim(&lock, &candidates, count.want())
-        .unwrap_or_else(|e| fail(e));
-    let Some(claim) = claim else {
-        let state = dir
-            .state(&lock, gpus, &policy, &caller.user)
-            .unwrap_or_else(|e| fail(e));
+    let Some(claim) = dir.claim(&lock, &candidates, count.want()) else {
+        let state = dir.state(&lock, gpus, &policy, &caller.user);
         return Err((policy, state));
     };
 
@@ -670,8 +659,10 @@ fn release_one(
     all: bool,
     lineage: &HashSet<u32>,
 ) -> Outcome {
-    if !dir.is_leased(lock, gpu).unwrap_or_else(|e| fail(e)) {
-        return Outcome::NoLease;
+    match dir.is_leased(lock, gpu) {
+        Ok(true) => {}
+        Ok(false) => return Outcome::NoLease,
+        Err(e) => return Outcome::Stuck(e.to_string()),
     }
     let Some(lease) = dir.lease(gpu) else {
         return Outcome::Stuck("its record cannot be read".into());
@@ -695,8 +686,10 @@ fn release_one(
 /// Move the expiry of `gpu`'s lease to `hours` from now. Its holder reads the
 /// new expiry within a second.
 fn renew_one(dir: &LeaseDir, lock: &DirLock, caller: &Caller, gpu: &Gpu, hours: f64) -> Outcome {
-    if !dir.is_leased(lock, gpu).unwrap_or_else(|e| fail(e)) {
-        return Outcome::NoLease;
+    match dir.is_leased(lock, gpu) {
+        Ok(true) => {}
+        Ok(false) => return Outcome::NoLease,
+        Err(e) => return Outcome::Stuck(e.to_string()),
     }
     let Some(mut lease) = dir.lease(gpu) else {
         return Outcome::Stuck("its record cannot be read".into());
@@ -724,7 +717,7 @@ fn targets<'a>(
 ) -> Vec<(u32, Option<&'a Gpu>)> {
     if all {
         let mine = |gpu: &&Gpu| {
-            dir.is_leased(lock, gpu).unwrap_or_else(|e| fail(e))
+            matches!(dir.is_leased(lock, gpu), Ok(true))
                 && dir
                     .lease(gpu)
                     .is_some_and(|lease| lease.uid == caller.uid && lease.host == caller.host)
@@ -840,13 +833,7 @@ fn main() {
         Action::Hold(args) => holder::hold(&args),
         action => action,
     };
-    let path = lease_dir();
-    let dir = LeaseDir::open(path.clone()).unwrap_or_else(|e| {
-        fail(format!(
-            "{e}; an admin can create the lease directory with `install -d -m 1777 {}`",
-            path.display()
-        ))
-    });
+    let dir = LeaseDir::open(lease_dir()).unwrap_or_else(|e| fail(e));
     let caller = caller();
     match action {
         Action::Status { json } => status(&dir, &caller, json),

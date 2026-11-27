@@ -69,7 +69,7 @@ gpu-lease status --json   # the same, for scripts
 gpu-lease status --json | jq '.free | length'
 ```
 
-States are `free`, `leased`, `busy` (a process runs without a lease), `reserved` and `claimed` (kept for another user). The table's footer counts the GPUs free to you. In the JSON, `.free` lists them. Each entry of `.gpus` holds `state`, `lease`, `processes`, `reserved` and `claimed_by`.
+States are `free`, `leased`, `busy` (a process runs without a lease), `reserved`, `claimed` (kept for another user) and `unusable` (you cannot open the GPU's lock file, and the details say who can fix it). The table's footer counts the GPUs free to you. In the JSON, `.free` lists them. Each entry of `.gpus` holds `state`, `lease`, `processes`, `reserved`, `claimed_by` and `problem`.
 
 ## Claims and Reservations
 
@@ -93,7 +93,7 @@ Every policy change goes to `audit.log` in the lease directory. So does every le
 | `--reason explains --ignore-claims or --allow-reserved` | `--reason` came without a flag that overrides the policy. Drop it. |
 | `MIG is enabled on GPU N` | `gpu-lease` leases whole GPUs only. |
 | `cannot load NVML` | This host has no NVIDIA driver. |
-| `an admin can create the lease directory` | The lease directory is missing and cannot be created. Read `references/admin.md`. |
+| `cannot create it` or `you cannot write to it` | The lease directory is missing or closed to you. The message names who can fix it. Read `references/admin.md`. |
 
 Jobs started with Jacob Schreiber's older Python `gpu-lease` keep their leases in `~/.gpu-leases`, which this tool does not read. They count as `busy` once their processes run.
 

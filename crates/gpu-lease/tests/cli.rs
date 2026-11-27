@@ -641,3 +641,25 @@ fn a_machine_without_a_policy_reserves_nothing() {
 
     assert_eq!(stdout(&out), "0\n", "{}", stderr(&out));
 }
+
+#[test]
+fn a_gpu_with_an_unusable_lock_file_is_shown_and_skipped() {
+    let machine = Machine::new(3);
+    let target = machine.tmp.path().join("target");
+    fs::write(&target, "").unwrap();
+    std::os::unix::fs::symlink(&target, machine.leases().join("GPU-1.lock")).unwrap();
+
+    let gpu = machine.gpu(1);
+    let table = machine.run(&["status"]);
+    let taken = machine.run(&["acquire", "--hours", "0.01"]);
+    machine.run(&["release", "--all"]);
+
+    assert_eq!(gpu["state"], "unusable");
+    assert!(
+        gpu["problem"].as_str().unwrap().contains("GPU-1.lock"),
+        "{gpu}"
+    );
+    assert!(table.status.success(), "{}", stderr(&table));
+    assert!(stdout(&table).contains("unusable"), "{}", stdout(&table));
+    assert_eq!(stdout(&taken), "2\n", "{}", stderr(&taken));
+}

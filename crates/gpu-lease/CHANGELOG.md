@@ -8,6 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- A GPU whose lock file a user cannot open shows as `unusable` in `status`, with who can fix it, and claims skip it. Before, the error stopped the whole command.
+- Each command opens up files of the lease directory that lack `rw-rw-rw-`, when their owner or root runs it.
+- An error that names the mode, the owner and the fix when the lease directory is closed to the caller.
 - `audit.log` records every lease that takes a reserved GPU, through `--allow-reserved` or `GPU_LEASE_RESERVED`, with `--reason` when given.
 
 ### Changed
@@ -20,6 +23,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - The default reservation of GPU 0. A machine without a `policy.json` reserves nothing, and `gpu-lease reserve 0` brings it back.
 - `GPU_LEASE_DIR` at run time, outside debug builds, and the search for `/var/lib/gpu-lease`.
+
+### Security
+
+- `gpu-lease` no longer follows symbolic links in the lease directory, so a link planted there cannot make another user's `gpu-lease` change the file it points to.
 
 ## [0.1.0] - 2026-11-26
 

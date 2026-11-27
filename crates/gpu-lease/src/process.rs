@@ -76,12 +76,18 @@ impl FromStr for Process {
     }
 }
 
+/// The name of the user with `uid`, or the number when it has no name.
+pub fn user_name(uid: u32) -> String {
+    User::from_uid(Uid::from_raw(uid))
+        .ok()
+        .flatten()
+        .map_or_else(|| uid.to_string(), |user| user.name)
+}
+
 /// The name of the user who runs process `pid`, or `None` when this machine
 /// shows no such process, as for one in another PID namespace.
 pub fn owner(pid: u32) -> Option<String> {
-    let uid = fs::metadata(format!("/proc/{pid}")).ok()?.uid();
-    let user = User::from_uid(Uid::from_raw(uid)).ok().flatten();
-    Some(user.map_or_else(|| uid.to_string(), |user| user.name))
+    Some(user_name(fs::metadata(format!("/proc/{pid}")).ok()?.uid()))
 }
 
 /// The command line of process `pid`, or `None` when it cannot be read.

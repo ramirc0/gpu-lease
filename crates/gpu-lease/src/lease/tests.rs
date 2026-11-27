@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::thread;
 
 use tempfile::TempDir;
@@ -47,7 +47,7 @@ fn indices(claim: &[Locked]) -> Vec<u32> {
 }
 
 fn claimed(dir: &LeaseDir, candidates: &[&Gpu], want: Want) -> Option<Vec<Locked>> {
-    dir.claim(&dir.lock().unwrap(), candidates, want).unwrap()
+    dir.claim(&dir.lock().unwrap(), candidates, want)
 }
 
 /// A policy that reserves `gpus` and claims nothing.
@@ -65,6 +65,7 @@ fn kinds(state: &State) -> Vec<&'static str> {
             GpuState::Leased(_) => "leased",
             GpuState::Reserved(_) => "reserved",
             GpuState::Claimed(_) => "claimed",
+            GpuState::Unusable(_) => "unusable",
             GpuState::Busy(_) => "busy",
             GpuState::Free => "free",
         })
@@ -180,9 +181,7 @@ fn state_ranks_leases_over_reservations_over_processes() {
     let claim = claimed(&dir, &[&gpus[0], &gpus[3]], Want::Exactly(2)).unwrap();
     claim[0].record(&lease("training")).unwrap();
 
-    let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &reserving(&[0, 1]), "me")
-        .unwrap();
+    let state = dir.state(&dir.lock().unwrap(), &gpus, &reserving(&[0, 1]), "me");
 
     assert_eq!(
         kinds(&state),
@@ -202,9 +201,7 @@ fn a_lease_without_a_readable_record_is_still_a_lease() {
     let gpus = gpus(1);
     let _claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
 
-    let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me")
-        .unwrap();
+    let state = dir.state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me");
 
     assert_eq!(state[&0], GpuState::Leased(None));
 }
@@ -218,9 +215,7 @@ fn a_record_left_by_an_ended_lease_does_not_make_a_lease() {
     claim[0].record(&lease("done")).unwrap();
     drop(claim);
 
-    let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me")
-        .unwrap();
+    let state = dir.state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me");
 
     assert_eq!(state[&0], GpuState::Free);
     assert_eq!(dir.lease(&gpus[0]).unwrap().note.as_deref(), Some("done"));
@@ -234,12 +229,8 @@ fn checking_a_gpu_does_not_hold_its_lock() {
 
     let lock = dir.lock().unwrap();
     assert!(!dir.is_leased(&lock, &gpus[0]).unwrap());
-    let _ = dir.state(&lock, &gpus, &reserving(&[]), "me").unwrap();
-    assert!(
-        dir.claim(&lock, &all(&gpus), Want::Exactly(1))
-            .unwrap()
-            .is_some()
-    );
+    let _ = dir.state(&lock, &gpus, &reserving(&[]), "me");
+    assert!(dir.claim(&lock, &all(&gpus), Want::Exactly(1)).is_some());
 }
 
 #[test]
@@ -304,9 +295,7 @@ fn another_users_claim_shows_on_an_otherwise_free_gpu() {
         claims: BTreeMap::from([(0, "alice".into()), (1, "alice".into()), (2, "me".into())]),
     };
 
-    let state = dir
-        .state(&dir.lock().unwrap(), &gpus, &policy, "me")
-        .unwrap();
+    let state = dir.state(&dir.lock().unwrap(), &gpus, &policy, "me");
 
     assert_eq!(state[&0], GpuState::Claimed("alice".into()));
     assert_eq!(
@@ -374,5 +363,73 @@ fn the_audit_log_gains_one_stamped_line_per_entry() {
     assert!(
         lines[0].starts_with("20") && lines[0].as_bytes()[10] == b'T',
         "{log}"
+    );
+}
+
+#[test]
+fn a_file_left_closed_is_opened_up_again() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(1);
+    for name in ["GPU-0.lock", "policy.json"] {
+        let path = dir.path.join(name);
+        fs::write(&path, if name == "policy.json" { "{}" } else { "" }).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let _claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
+    dir.policy(&dir.lock().unwrap()).unwrap();
+
+    assert_eq!(mode(&dir.path.join("GPU-0.lock")), 0o666);
+    assert_eq!(mode(&dir.path.join("policy.json")), 0o666);
+}
+
+#[test]
+fn a_linked_lock_file_makes_its_gpu_unusable_and_is_never_followed() {
+    let tmp = TempDir::new().unwrap();
+    let dir = lease_dir(&tmp);
+    let gpus = gpus(3);
+    let target = tmp.path().join("someone's file");
+    fs::write(&target, "keep me").unwrap();
+    fs::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, dir.path.join("GPU-1.lock")).unwrap();
+
+    let state = dir.state(&dir.lock().unwrap(), &gpus, &reserving(&[]), "me");
+    let claim = claimed(&dir, &all(&gpus[1..]), Want::Exactly(1)).unwrap();
+
+    let GpuState::Unusable(why) = &state[&1] else {
+        panic!("{:?}", state[&1])
+    };
+    assert!(why.contains("GPU-1.lock"), "{why}");
+    assert_eq!(kinds(&state), ["free", "unusable", "free"]);
+    assert_eq!(indices(&claim), [2], "the linked GPU is skipped");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "keep me");
+    assert_eq!(mode(&target), 0o600);
+}
+
+#[test]
+fn a_closed_lease_directory_says_who_can_open_it() {
+    if nix::unistd::Uid::current().is_root() {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("leases");
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o555)).unwrap();
+
+    let error = LeaseDir::open(path.clone()).err().unwrap();
+    fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+
+    let me = crate::process::user_name(nix::unistd::Uid::current().as_raw());
+    let message = error.to_string();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(message.contains("you cannot write to it"), "{message}");
+    assert!(
+        message.contains(&format!("mode 555 and belongs to {me}")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("chmod 1777 {}", path.display())),
+        "{message}"
     );
 }
