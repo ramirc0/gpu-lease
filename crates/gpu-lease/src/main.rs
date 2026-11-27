@@ -7,6 +7,7 @@ mod process;
 
 use std::collections::HashSet;
 use std::fmt::Display;
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
@@ -14,12 +15,11 @@ use std::time::Duration;
 
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
-use nix::sys::signal::{Signal, kill};
-use nix::unistd::{Pid, Uid, User, gethostname};
+use nix::unistd::{Uid, User, gethostname};
 
 use gpu::Gpu;
 use holder::HoldArgs;
-use lease::{DirLock, GpuState, Lease, LeaseDir, State, Want, now};
+use lease::{DirLock, GpuState, Lease, LeaseDir, Locked, State, Want, now};
 use process::{Process, lineage};
 
 /// Claim GPUs atomically so concurrent jobs do not collide.
@@ -331,23 +331,43 @@ fn take(dir: &LeaseDir, caller: &Caller, gpus: &[Gpu], count: &Count, terms: Ter
         ))
     };
 
-    let mut lease = Lease {
-        user: caller.user.clone(),
-        uid: caller.uid,
-        host: caller.host.clone(),
-        holder: None,
-        job: terms.job,
-        note: terms.note,
-        cmd: terms.cmd,
-        acquired_at: now(),
-        expires_at: terms.expires_at,
-    };
-    claim.record(&lease).unwrap_or_else(|e| fail(e));
-    let holder = holder::spawn(&claim, lease.job, lease.expires_at)
-        .unwrap_or_else(|e| fail(format!("cannot start the lease holder: {e}")));
+    let acquired_at = now();
+    let mut holders = Vec::new();
+    for locked in &claim {
+        let lease = Lease {
+            user: caller.user.clone(),
+            uid: caller.uid,
+            host: caller.host.clone(),
+            holder: None,
+            job: terms.job,
+            note: terms.note.clone(),
+            cmd: terms.cmd.clone(),
+            acquired_at,
+            expires_at: terms.expires_at,
+        };
+        match start_holder(locked, lease) {
+            Ok(holder) => holders.push(holder),
+            Err(e) => {
+                for holder in holders {
+                    let _ = holder::stop(holder);
+                }
+                fail(format!("cannot start the lease holder: {e}"));
+            }
+        }
+    }
+    claim.iter().map(|locked| locked.index).collect()
+}
+
+/// Record `lease` for `locked`, start the process that holds the lock, then
+/// record that process as the holder.
+fn start_holder(locked: &Locked, mut lease: Lease) -> io::Result<Process> {
+    locked.record(&lease)?;
+    let holder = holder::spawn(locked, lease.job, lease.expires_at)?;
     lease.holder = Some(holder);
-    claim.record(&lease).unwrap_or_else(|e| fail(e));
-    claim.gpus().to_vec()
+    locked.record(&lease).inspect_err(|_| {
+        let _ = holder::stop(holder);
+    })?;
+    Ok(holder)
 }
 
 fn status(dir: &LeaseDir, caller: &Caller) {
@@ -420,8 +440,7 @@ fn release_one(
     let Some(holder) = lease.holder.filter(Process::is_alive) else {
         return Outcome::Stuck("its holder is not running".into());
     };
-    let pid = Pid::from_raw(holder.pid.try_into().unwrap_or(i32::MAX));
-    if let Err(e) = kill(pid, Signal::SIGTERM) {
+    if let Err(e) = holder::stop(holder) {
         return Outcome::Stuck(format!("cannot stop its holder, PID {}: {e}", holder.pid));
     }
     match dir.wait_free(lock, gpu, Duration::from_secs(5)) {

@@ -121,6 +121,25 @@ fn an_acquired_gpu_stays_leased_after_the_command_exits_until_released() {
 }
 
 #[test]
+fn releasing_one_gpu_of_a_lease_keeps_the_others() {
+    let machine = Machine::new(3);
+    let out = machine.run(&["acquire", "-n", "2", "--hours", "0.01"]);
+    assert_eq!(stdout(&out), "1,2\n");
+
+    let release = machine.run(&["release", "1"]);
+    let status = machine.status();
+    machine.run(&["release", "--all"]);
+
+    assert!(
+        stderr(&release).contains("GPU 1: released"),
+        "{}",
+        stderr(&release)
+    );
+    assert!(status.contains("GPU 1: free"), "{status}");
+    assert!(status.contains("GPU 2: leased"), "{status}");
+}
+
+#[test]
 fn run_holds_the_gpu_while_its_job_runs_and_lets_go_after() {
     let machine = Machine::new(3);
     let script = format!("{BIN} status; echo CVD=$CUDA_VISIBLE_DEVICES ORDER=$CUDA_DEVICE_ORDER");

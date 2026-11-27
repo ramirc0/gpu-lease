@@ -67,12 +67,12 @@ pub struct DirLock {
     _file: File,
 }
 
-/// GPUs locked for one lease. Dropping it closes this process's copies of the
-/// locks; a holder that inherited them keeps the GPUs.
-pub struct Claim {
-    gpus: Vec<u32>,
-    locks: Vec<File>,
-    paths: Vec<PathBuf>,
+/// One GPU's lock, held by this process. Dropping it closes this process's
+/// copy; a holder that inherited the lock keeps the GPU.
+pub struct Locked {
+    pub index: u32,
+    file: File,
+    path: PathBuf,
 }
 
 /// Seconds since the Unix epoch.
@@ -232,35 +232,31 @@ impl LeaseDir {
         _lock: &DirLock,
         candidates: &[&Gpu],
         want: Want,
-    ) -> io::Result<Option<Claim>> {
+    ) -> io::Result<Option<Vec<Locked>>> {
         let limit = match want {
             Want::Exactly(n) | Want::UpTo(n) => n,
             Want::All => usize::MAX,
         };
-        let mut claim = Claim {
-            gpus: Vec::new(),
-            locks: Vec::new(),
-            paths: Vec::new(),
-        };
+        let mut claim = Vec::new();
         for gpu in candidates {
-            if claim.gpus.len() == limit {
+            if claim.len() == limit {
                 break;
             }
             let path = self.lock_path(gpu);
             let file = open_shared(&path)?;
             match file.try_lock() {
-                Ok(()) => {
-                    claim.gpus.push(gpu.index);
-                    claim.locks.push(file);
-                    claim.paths.push(path);
-                }
+                Ok(()) => claim.push(Locked {
+                    index: gpu.index,
+                    file,
+                    path,
+                }),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => return Err(at(&path)(e)),
             }
         }
         let enough = match want {
-            Want::Exactly(n) => claim.gpus.len() == n,
-            Want::UpTo(_) | Want::All => !claim.gpus.is_empty(),
+            Want::Exactly(n) => claim.len() == n,
+            Want::UpTo(_) | Want::All => !claim.is_empty(),
         };
         Ok(enough.then_some(claim))
     }
@@ -283,32 +279,24 @@ impl LeaseDir {
     }
 }
 
-impl Claim {
-    /// The indices of the claimed GPUs, in claim order.
-    pub fn gpus(&self) -> &[u32] {
-        &self.gpus
+impl Locked {
+    /// This process's handle on the lock.
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
-    /// This process's handles on the claimed locks.
-    pub fn locks(&self) -> &[File] {
-        &self.locks
-    }
-
-    /// A lock file of the claim, where a holder reads the lease.
+    /// The lock file, where the GPU's holder rereads its lease.
     pub fn path(&self) -> &Path {
-        &self.paths[0]
+        &self.path
     }
 
-    /// Record `lease` in every lock file of the claim.
+    /// Record `lease` in the lock file.
     ///
     /// # Errors
     ///
-    /// Fails when a lock file cannot be written.
+    /// Fails when the lock file cannot be written.
     pub fn record(&self, lease: &Lease) -> io::Result<()> {
-        for (file, path) in self.locks.iter().zip(&self.paths) {
-            write_lease(file, lease).map_err(at(path))?;
-        }
-        Ok(())
+        write_lease(&self.file, lease).map_err(at(&self.path))
     }
 }
 

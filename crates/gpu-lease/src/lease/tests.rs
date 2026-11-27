@@ -37,7 +37,11 @@ fn lease(note: &str) -> Lease {
     }
 }
 
-fn claimed(dir: &LeaseDir, candidates: &[&Gpu], want: Want) -> Option<Claim> {
+fn indices(claim: &[Locked]) -> Vec<u32> {
+    claim.iter().map(|locked| locked.index).collect()
+}
+
+fn claimed(dir: &LeaseDir, candidates: &[&Gpu], want: Want) -> Option<Vec<Locked>> {
     dir.claim(&dir.lock().unwrap(), candidates, want).unwrap()
 }
 
@@ -87,8 +91,8 @@ fn a_claim_locks_the_first_unleased_candidates_in_order() {
     let first = claimed(&dir, &order, Want::Exactly(2)).unwrap();
     let second = claimed(&dir, &order, Want::Exactly(1)).unwrap();
 
-    assert_eq!(first.gpus(), [2, 0]);
-    assert_eq!(second.gpus(), [3]);
+    assert_eq!(indices(&first), [2, 0]);
+    assert_eq!(indices(&second), [3]);
 }
 
 #[test]
@@ -102,7 +106,7 @@ fn a_claim_is_all_or_nothing() {
 
     let rest = claimed(&dir, &[&gpus[1], &gpus[2]], Want::Exactly(2)).unwrap();
     assert_eq!(
-        rest.gpus(),
+        indices(&rest),
         [1, 2],
         "the failed claim let go of what it took"
     );
@@ -116,9 +120,9 @@ fn up_to_and_all_take_what_is_unleased_and_refuse_when_nothing_is() {
     let _held = claimed(&dir, &[&gpus[1]], Want::Exactly(1)).unwrap();
 
     let some = claimed(&dir, &all(&gpus), Want::UpTo(2)).unwrap();
-    assert_eq!(some.gpus(), [0, 2]);
+    assert_eq!(indices(&some), [0, 2]);
     let rest = claimed(&dir, &all(&gpus), Want::All).unwrap();
-    assert_eq!(rest.gpus(), [3]);
+    assert_eq!(indices(&rest), [3]);
     assert!(claimed(&dir, &all(&gpus), Want::UpTo(1)).is_none());
     assert!(claimed(&dir, &all(&gpus), Want::All).is_none());
 }
@@ -140,13 +144,13 @@ fn concurrent_claims_never_share_a_gpu() {
     let dir = lease_dir(&tmp);
     let gpus = gpus(8);
 
-    let claims: Vec<Claim> = thread::scope(|s| {
+    let claims: Vec<Vec<Locked>> = thread::scope(|s| {
         let callers: Vec<_> = (0..8)
             .map(|_| s.spawn(|| claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap()))
             .collect();
         callers.into_iter().map(|c| c.join().unwrap()).collect()
     });
-    let mut taken: Vec<u32> = claims.iter().flat_map(|c| c.gpus().to_vec()).collect();
+    let mut taken: Vec<u32> = claims.iter().flat_map(|c| indices(c)).collect();
     taken.sort_unstable();
 
     assert_eq!(taken, [0, 1, 2, 3, 4, 5, 6, 7]);
@@ -160,7 +164,7 @@ fn state_ranks_leases_over_reservations_over_processes() {
     gpus[2].processes = vec![999];
     gpus[3].processes = vec![999];
     let claim = claimed(&dir, &[&gpus[0], &gpus[3]], Want::Exactly(2)).unwrap();
-    claim.record(&lease("training")).unwrap();
+    claim[0].record(&lease("training")).unwrap();
 
     let state = dir
         .state(&dir.lock().unwrap(), &gpus, &HashSet::from([0, 1]))
@@ -197,7 +201,7 @@ fn a_record_left_by_an_ended_lease_does_not_make_a_lease() {
     let dir = lease_dir(&tmp);
     let gpus = gpus(1);
     let claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
-    claim.record(&lease("done")).unwrap();
+    claim[0].record(&lease("done")).unwrap();
     drop(claim);
 
     let state = dir
@@ -231,8 +235,8 @@ fn a_shorter_record_replaces_a_longer_one_whole() {
     let gpus = gpus(1);
     let claim = claimed(&dir, &all(&gpus), Want::Exactly(1)).unwrap();
 
-    claim.record(&lease(&"long ".repeat(100))).unwrap();
-    claim.record(&lease("short")).unwrap();
+    claim[0].record(&lease(&"long ".repeat(100))).unwrap();
+    claim[0].record(&lease("short")).unwrap();
 
     assert_eq!(dir.lease(&gpus[0]).unwrap().note.as_deref(), Some("short"));
 }

@@ -1,4 +1,4 @@
-//! The background process that keeps a lease's GPU locks held.
+//! The background process that keeps one GPU's lease lock held.
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
@@ -9,15 +9,16 @@ use std::time::Duration;
 
 use clap::Args;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-use nix::unistd::setsid;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, setsid};
 
-use crate::lease::{Claim, now, read};
+use crate::lease::{Locked, now, read};
 use crate::process::Process;
 
 /// Arguments of the hidden `__hold` command, which [`spawn`] passes.
 #[derive(Args)]
 pub struct HoldArgs {
-    /// A lock file of the lease, where the holder rereads its expiry.
+    /// The GPU's lock file, where the holder rereads its expiry.
     #[arg(long)]
     lease: PathBuf,
 
@@ -35,21 +36,45 @@ pub struct HoldArgs {
     detached: bool,
 }
 
-/// Start a holder for `claim` and return it.
+/// Start a holder for `locked` and return it.
 ///
-/// The holder inherits the claim's locks, so the GPUs stay locked after this
-/// process closes its copies. It keeps them until `job` exits, the lease
-/// expires, or it receives SIGTERM.
+/// The holder inherits this one lock, so the GPU stays locked after this
+/// process closes its copy. Every other descriptor stays close-on-exec, so
+/// each GPU of a lease has its own holder and can be released alone. The
+/// holder keeps the lock until `job` exits, the lease expires, or it receives
+/// SIGTERM.
 ///
 /// # Errors
 ///
 /// Fails when the holder cannot be started or does not report itself.
-pub fn spawn(claim: &Claim, job: Option<Process>, expires_at: Option<f64>) -> io::Result<Process> {
-    for lock in claim.locks() {
-        fcntl(lock, FcntlArg::F_SETFD(FdFlag::empty()))?;
+pub fn spawn(
+    locked: &Locked,
+    job: Option<Process>,
+    expires_at: Option<f64>,
+) -> io::Result<Process> {
+    fcntl(locked.file(), FcntlArg::F_SETFD(FdFlag::empty()))?;
+    let started = start(locked.path(), job, expires_at);
+    fcntl(locked.file(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    started
+}
+
+/// Ask `holder` to let go of its lock, if it still runs.
+///
+/// # Errors
+///
+/// Fails when the signal cannot be sent, for example to another user's
+/// holder.
+pub fn stop(holder: Process) -> nix::Result<()> {
+    if !holder.is_alive() {
+        return Ok(());
     }
+    let pid = i32::try_from(holder.pid).map_err(|_| nix::Error::ESRCH)?;
+    kill(Pid::from_raw(pid), Signal::SIGTERM)
+}
+
+fn start(lock: &Path, job: Option<Process>, expires_at: Option<f64>) -> io::Result<Process> {
     let mut holder = Command::new(env::current_exe()?);
-    holder.args(["__hold", "--lease"]).arg(claim.path());
+    holder.args(["__hold", "--lease"]).arg(lock);
     if let Some(job) = job {
         holder.arg("--job").arg(job.to_string());
     }
