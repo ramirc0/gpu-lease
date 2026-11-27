@@ -23,11 +23,16 @@ From the repository root:
 cargo install --locked --path crates/gpu-lease
 ```
 
-Every user on a machine must resolve the same lease directory. `gpu-lease` uses `GPU_LEASE_DIR` if it is set. Otherwise, it uses `/var/lib/gpu-lease` if that exists, and else creates `/scratch/gpu-lease`. An admin sets up the canonical directory once per machine:
+The lease directory is fixed at build time, so every user on a machine must run a build with the same one. It defaults to `/scratch/gpu-lease`, which suits the PGL machines. To use another, set `GPU_LEASE_DIR` when you build:
 
 ```sh
-sudo install -d -m 1777 /var/lib/gpu-lease            # open to every user
-sudo install -d -m 3770 -g GROUP /var/lib/gpu-lease   # open to one group
+GPU_LEASE_DIR=/var/lib/gpu-lease cargo install --locked --path crates/gpu-lease
+```
+
+A missing directory is created on first use, world-writable and sticky like `/tmp`. An admin can create it instead, to admit one group:
+
+```sh
+sudo install -d -m 3770 -g GROUP /var/lib/gpu-lease
 ```
 
 ### Executing program

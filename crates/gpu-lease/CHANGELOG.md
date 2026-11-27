@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- The lease directory is fixed when `gpu-lease` is built, from `GPU_LEASE_DIR`, and defaults to `/scratch/gpu-lease`.
+
+### Removed
+
+- `GPU_LEASE_DIR` at run time, outside debug builds, and the search for `/var/lib/gpu-lease`.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

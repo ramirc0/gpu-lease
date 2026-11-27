@@ -16,16 +16,21 @@ CARGO_HOME=/scratch/$USER/cargo cargo install --locked --path crates/gpu-lease -
 
 ## The Lease Directory
 
-Every user on a machine MUST resolve the same lease directory, or their leases do not see each other. `gpu-lease` uses `GPU_LEASE_DIR` if it is set. Otherwise, it uses `/var/lib/gpu-lease` if that exists, and else creates `/scratch/gpu-lease` with mode 1777. You SHOULD set `GPU_LEASE_DIR` only for tests.
+Every user on a machine MUST run a build with the same lease directory, or their leases do not see each other. The directory is fixed when `gpu-lease` is built, from `GPU_LEASE_DIR`, and defaults to `/scratch/gpu-lease`. `gpu-lease status` shows it. Release builds ignore `GPU_LEASE_DIR` at run time. Debug builds honor it, so that tests can use their own.
 
-An admin sets up the canonical directory once per machine:
+To build for another directory, such as one an admin made:
 
 ```sh
-sudo install -d -m 1777 /var/lib/gpu-lease            # open to every user
-sudo install -d -m 3770 -g GROUP /var/lib/gpu-lease   # open to one group
+GPU_LEASE_DIR=/var/lib/gpu-lease cargo install --locked --path crates/gpu-lease
 ```
 
-Every `gpu-lease` switches to `/var/lib/gpu-lease` as soon as it exists. Create it while no leases are held, since leases in `/scratch/gpu-lease` stop counting.
+A missing directory is created on first use, world-writable and sticky like `/tmp`. An admin can create it instead, to admit one group:
+
+```sh
+sudo install -d -m 3770 -g GROUP /var/lib/gpu-lease
+```
+
+Moving to a new directory MUST happen while no leases are held, since leases in the old one stop counting.
 
 ## Files
 

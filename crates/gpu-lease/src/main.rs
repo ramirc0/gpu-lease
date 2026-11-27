@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt::Display;
 use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, exit};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -43,10 +43,11 @@ use process::{Process, lineage};
 /// the audit log in the lease directory. GPU_LEASE_RESERVED overrides the
 /// reservations for one caller.
 ///
-/// Every user on a machine shares one lease directory: GPU_LEASE_DIR if set,
-/// else /var/lib/gpu-lease if it exists, else /scratch/gpu-lease, created on
-/// first use. An admin sets up the canonical one with `install -d -m 1777
-/// /var/lib/gpu-lease`, or with `-m 3770 -g GROUP` to admit one group.
+/// Every user on a machine shares one lease directory. It is fixed when
+/// gpu-lease is built, from GPU_LEASE_DIR, and defaults to /scratch/gpu-lease.
+/// `status` shows it. A missing one is created world-writable and sticky, like
+/// /tmp. An admin can create it instead, as with `install -d -m 3770 -g GROUP
+/// DIR` to admit one group.
 ///
 /// A lease is an flock on the GPU's lock file in that directory. A small
 /// background process holds it until the job exits, the lease expires, or
@@ -343,28 +344,27 @@ fn caller() -> Caller {
     }
 }
 
-/// The lease directory that every user on this machine shares.
+/// The lease directory that every user on a machine shares. It is fixed when
+/// gpu-lease is built, from GPU_LEASE_DIR at build time, so that no one splits
+/// the leases by setting a variable. The PGL machines keep it on local /scratch.
+const LEASE_DIR: &str = match option_env!("GPU_LEASE_DIR") {
+    Some(dir) => dir,
+    None => "/scratch/gpu-lease",
+};
+
+const _: () = assert!(
+    matches!(LEASE_DIR.as_bytes().first(), Some(b'/')),
+    "GPU_LEASE_DIR must be an absolute path"
+);
+
+/// The lease directory. Debug builds also take GPU_LEASE_DIR at run time, so
+/// that tests can use their own.
 fn lease_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("GPU_LEASE_DIR") {
-        let home = || std::env::home_dir().unwrap_or_else(|| fail("cannot find home directory"));
-        return match dir.strip_prefix('~') {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-                home().join(rest.trim_start_matches('/'))
-            }
-            _ => PathBuf::from(dir),
-        };
+    #[cfg(debug_assertions)]
+    if let Some(dir) = std::env::var_os("GPU_LEASE_DIR") {
+        return PathBuf::from(dir);
     }
-    let canonical = Path::new("/var/lib/gpu-lease");
-    if canonical.is_dir() {
-        return canonical.to_path_buf();
-    }
-    if Path::new("/scratch").is_dir() {
-        return PathBuf::from("/scratch/gpu-lease");
-    }
-    fail(
-        "no lease directory: ask an admin to create /var/lib/gpu-lease (see --help), \
-         or set GPU_LEASE_DIR",
-    )
+    PathBuf::from(LEASE_DIR)
 }
 
 fn gpus() -> Vec<Gpu> {
@@ -839,7 +839,13 @@ fn main() {
         Action::Hold(args) => holder::hold(&args),
         action => action,
     };
-    let dir = LeaseDir::open(lease_dir()).unwrap_or_else(|e| fail(e));
+    let path = lease_dir();
+    let dir = LeaseDir::open(path.clone()).unwrap_or_else(|e| {
+        fail(format!(
+            "{e}; an admin can create the lease directory with `install -d -m 1777 {}`",
+            path.display()
+        ))
+    });
     let caller = caller();
     match action {
         Action::Status { json } => status(&dir, &caller, json),

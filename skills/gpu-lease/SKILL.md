@@ -82,7 +82,7 @@ Every policy change goes to `audit.log` in the lease directory. So does every le
 | `GPU 0 is reserved (...)` or `GPU 4 is claimed by alice` | `--gpu` named a GPU set aside for others. Pick another, or ask the user. |
 | `MIG is enabled on GPU N` | `gpu-lease` leases whole GPUs only. |
 | `cannot load NVML` | This host has no NVIDIA driver. |
-| `no lease directory` | Read `references/admin.md`. |
+| `an admin can create the lease directory` | The lease directory is missing and cannot be created. Read `references/admin.md`. |
 
 Jobs started with Jacob Schreiber's older Python `gpu-lease` keep their leases in `~/.gpu-leases`, which this tool does not read. They count as `busy` once their processes run.
 
