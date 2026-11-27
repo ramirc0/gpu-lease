@@ -13,8 +13,12 @@ use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand};
 use nix::unistd::{Uid, User, gethostname};
 use nvml_wrapper::Nvml;
+use nvml_wrapper::error::NvmlError;
 
 use lease::{ClaimError, GpuState, Gpus, Leases, Outcome, State, Terms, Want, Which, now};
+
+/// `NVML_DEVICE_MIG_ENABLE`, which `nvml-wrapper` does not re-export.
+const NVML_DEVICE_MIG_ENABLE: u32 = 1;
 
 /// Claim GPUs atomically so concurrent jobs do not collide.
 ///
@@ -41,6 +45,7 @@ use lease::{ClaimError, GpuState, Gpus, Leases, Outcome, State, Terms, Want, Whi
 /// to the leased indices, so torch sees them as cuda:0..N-1. GPU_LEASE_IDS
 /// carries the physical indices in both forms. Both set
 /// CUDA_DEVICE_ORDER=PCI_BUS_ID, so CUDA numbers GPUs as `nvidia-smi` does.
+/// GPUs with MIG enabled are refused, since leases cover whole GPUs.
 ///
 /// This coordinates one user's jobs. It is not a scheduler. Nothing stops a
 /// job that ignores the tool, and there is no queue. A caller that finds
@@ -216,9 +221,18 @@ fn gpus() -> Gpus {
         .unwrap_or_else(|e| fail(format!("NVML: {e}")));
     (0..count)
         .map(|idx| {
-            let pids = nvml
+            let device = nvml
                 .device_by_index(idx)
-                .and_then(|device| device.running_compute_processes())
+                .unwrap_or_else(|e| fail(format!("NVML, GPU {idx}: {e}")));
+            match device.mig_mode() {
+                Ok(mode) if mode.current == NVML_DEVICE_MIG_ENABLE => fail(format!(
+                    "MIG is enabled on GPU {idx}; gpu-lease leases whole GPUs only"
+                )),
+                Ok(_) | Err(NvmlError::NotSupported) => {}
+                Err(e) => fail(format!("NVML, GPU {idx}: {e}")),
+            }
+            let pids = device
+                .running_compute_processes()
                 .unwrap_or_else(|e| fail(format!("NVML, GPU {idx}: {e}")));
             (idx, pids.into_iter().map(|p| p.pid).collect())
         })
