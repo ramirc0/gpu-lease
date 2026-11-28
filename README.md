@@ -17,13 +17,13 @@ Every user on a machine shares one lease directory. A lease is an `flock` on the
 
 ### Installing
 
-From GitHub, as a collaborator on the private repository:
+From GitHub:
 
 ```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ssh://git@github.com/ramirc0/gpu-lease.git
+cargo install --locked --git https://github.com/ramirc0/gpu-lease
 ```
 
-`CARGO_NET_GIT_FETCH_WITH_CLI` makes cargo clone with `git`, so your SSH setup works. Add `--tag gpu-lease-v0.1.0` to pin a release. From a clone, run this at its root instead:
+Add `--tag gpu-lease-v0.1.0` to pin a release. From a clone, run this at its root instead:
 
 ```sh
 cargo install --locked --path .
