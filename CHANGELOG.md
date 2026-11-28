@@ -23,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The audit log is one JSON object per line, with local time, host, user, GPU and event, in a file per month such as `audit-2026-11.log`. `audit.log` and its text lines are no longer written.
 - Leases list the reservations and claims they overrode under `overrides`, in place of `overrode`. This changes `status --json`.
 - The lease directory is fixed when `gpu-lease` is built, from `GPU_LEASE_DIR`, and defaults to `/scratch/gpu-lease`.
+- `gpu-lease` has its own repository, `ramirc0/gpu-lease`, with the crate at its root. Install from a clone with `cargo install --locked --path .`.
 
 ### Removed
 
@@ -53,5 +54,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `CUDA_DEVICE_ORDER=PCI_BUS_ID` in the environment of jobs that `run` starts, so CUDA numbers GPUs as `nvidia-smi` does.
 - Refusal of GPUs with MIG enabled, since leases cover whole GPUs.
 
-[Unreleased]: https://github.com/ramirc0/pgl-utils/compare/gpu-lease-v0.1.0...HEAD
-[0.1.0]: https://github.com/ramirc0/pgl-utils/releases/tag/gpu-lease-v0.1.0
+[Unreleased]: https://github.com/ramirc0/gpu-lease/compare/gpu-lease-v0.1.0...HEAD
+[0.1.0]: https://github.com/ramirc0/gpu-lease/releases/tag/gpu-lease-v0.1.0

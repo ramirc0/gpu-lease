@@ -5,13 +5,13 @@
 From GitHub, as a collaborator on the private repository:
 
 ```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ssh://git@github.com/ramirc0/pgl-utils.git gpu-lease
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ssh://git@github.com/ramirc0/gpu-lease.git
 ```
 
 `CARGO_NET_GIT_FETCH_WITH_CLI` makes cargo clone with `git`, so your SSH setup works. Add `--tag gpu-lease-v0.1.0` to pin a release. From a clone, run this at its root instead:
 
 ```sh
-cargo install --locked --path crates/gpu-lease
+cargo install --locked --path .
 ```
 
 On the js hosts, `/home` is CephFS. If cargo hangs while it reads `~/.cargo/registry`, put its cache on local disk with `CARGO_HOME=/scratch/$USER/cargo`, and add `--root ~/.cargo` so the binary still lands in `~/.cargo/bin`.
@@ -23,7 +23,7 @@ Every user on a machine MUST run a build with the same lease directory, or their
 To build for another directory, such as one an admin made:
 
 ```sh
-GPU_LEASE_DIR=/var/lib/gpu-lease cargo install --locked --path crates/gpu-lease
+GPU_LEASE_DIR=/var/lib/gpu-lease cargo install --locked --path .
 ```
 
 A missing directory is created on first use, world-writable and sticky like `/tmp`. An admin can create it instead, to admit one group:

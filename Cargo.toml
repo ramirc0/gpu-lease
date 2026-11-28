@@ -1,15 +1,26 @@
-[workspace]
-members = ["crates/*"]
-resolver = "3"
-
-[workspace.package]
+[package]
+name = "gpu-lease"
+description = "Claim GPUs atomically so concurrent jobs do not collide"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 
-[workspace.lints.rust]
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+nix = { version = "0.32.0", features = ["fs", "hostname", "process", "signal", "user"] }
+nvml-wrapper = "0.13.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[lints.rust]
 missing_docs = "warn"
 
-[workspace.lints.clippy]
+[lints.clippy]
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
 mod_module_files = "warn"

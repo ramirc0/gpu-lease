@@ -20,19 +20,19 @@ Every user on a machine shares one lease directory. A lease is an `flock` on the
 From GitHub, as a collaborator on the private repository:
 
 ```sh
-CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ssh://git@github.com/ramirc0/pgl-utils.git gpu-lease
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo install --locked --git ssh://git@github.com/ramirc0/gpu-lease.git
 ```
 
 `CARGO_NET_GIT_FETCH_WITH_CLI` makes cargo clone with `git`, so your SSH setup works. Add `--tag gpu-lease-v0.1.0` to pin a release. From a clone, run this at its root instead:
 
 ```sh
-cargo install --locked --path crates/gpu-lease
+cargo install --locked --path .
 ```
 
 The lease directory is fixed at build time, so every user on a machine must run a build with the same one. It defaults to `/scratch/gpu-lease`, which suits the PGL machines. To use another, set `GPU_LEASE_DIR` when you build:
 
 ```sh
-GPU_LEASE_DIR=/var/lib/gpu-lease cargo install --locked --path crates/gpu-lease
+GPU_LEASE_DIR=/var/lib/gpu-lease cargo install --locked --path .
 ```
 
 A missing directory is created on first use, world-writable and sticky like `/tmp`. An admin can create it instead, to admit one group:
